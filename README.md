@@ -37,7 +37,15 @@ How it works, per scan:
 2. Each leg passes the liquidity and quality checks below.
 3. Natural net debit (buy call at ask, sell put at bid) is at most `max_natural_net_debit`.
 4. Call mid and put mid differ by at most `max_mid_abs_diff` ("net even" at mid prices).
-5. Every call/put combination that passes is returned, sorted by smallest |mid net debit|, then natural net debit.
+5. **Skew overcharge rule** (below) must be positive for the sold put and for the pair.
+6. Every call/put combination that passes is returned, sorted by largest `net_skew_edge`, then smallest |mid net debit|.
+
+**Skew overcharge rule:**
+
+- *Premise:* the at-the-money (ATM) implied volatility is the market's cleanest estimate of how much the stock will actually move. Investors constantly buy out-of-the-money puts for crash protection, so those puts trade at IVs well above ATM IV and cost more than they "should".
+- *Baseline:* for each ticker and expiry, flat ATM IV is the IV at the strike nearest spot (call and put IV averaged), taken from all quoted contracts for that expiry, not only those that pass the liquidity filters.
+- *Overcharge:* each leg is priced with Black-Scholes at that single flat ATM IV (`call_flat_price`, `put_flat_price`: what it would cost without skew). `skew premium = market mid − flat-vol price` is the extra dollars per share paid purely because of skew (`call_skew_premium`, `put_skew_premium`).
+- *Rule:* you sell the put, so you want it to be the overpriced leg. A pair passes only if `put_skew_premium > min_put_skew_premium` and `net_skew_edge = put_skew_premium − call_skew_premium > min_net_skew_edge` (both default 0). Pairs are ranked by `net_skew_edge`, largest first.
 
 **Thresholds (`ScreenerConfig`, set in `main()` of `monitor_risk_reversals.py`):**
 
@@ -51,11 +59,13 @@ How it works, per scan:
 | `max_mid_abs_diff` | 0.25 | \|call mid − put mid\| must be at most this |
 | `risk_free_rate` | 0.04 | Used for Black-Scholes IV and delta |
 | `min_abs_delta` / `max_abs_delta` | 0.10 / 0.45 | Each leg's \|delta\| must be in this range (my addition; adjust to taste) |
+| `min_put_skew_premium` | 0.0 | Sold put's skew premium (market mid − price at flat ATM IV) must exceed this, per share |
+| `min_net_skew_edge` | 0.0 | Put skew premium − call skew premium must exceed this, per share |
 | `min_skew_history` | 20 | History rows needed before a skew percentile is reported |
 
 **Greeks and skew:** IV is solved from each leg's mid price with Black-Scholes (spot, strike, time, risk-free rate, dividend yield) unless IV is supplied (`--use-schwab-iv`). Delta comes from that IV. Skew = put IV − call IV. `skew_percentile` is the share of historical skew values for that ticker at or below the current skew; it is `NaN` until there are `min_skew_history` rows. The monitor currently passes an empty history, so it is always `NaN`.
 
-**Output columns:** `ticker, expiry, dte, spot, call_strike, put_strike, call_bid, call_ask, put_bid, put_ask, call_mid, put_mid, natural_net_debit, mid_net_debit, call_delta, put_delta, call_iv, put_iv, skew, skew_percentile, call_oi, put_oi, call_volume, put_volume`.
+**Output columns:** `ticker, expiry, dte, spot, call_strike, put_strike, call_bid, call_ask, put_bid, put_ask, call_mid, put_mid, natural_net_debit, mid_net_debit, call_delta, put_delta, call_iv, put_iv, atm_iv, call_flat_price, put_flat_price, call_skew_premium, put_skew_premium, net_skew_edge, skew, skew_percentile, call_oi, put_oi, call_volume, put_volume`.
 
 **Highlighting rule (in `monitor_risk_reversals.py`, verified):** each printed result gets a `strike_diff` column, `|call strike − put strike|`. When it is below `--max-strike-diff` (default $50), the row is shown in bold white on green and ends with `<<< NARROW`. It uses the `call_strike` and `put_strike` output columns.
 
