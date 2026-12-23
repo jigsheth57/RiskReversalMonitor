@@ -1,0 +1,349 @@
+#!/usr/bin/env python3
+"""
+Continuously monitor for bullish risk-reversal opportunities using real-time
+Schwab market data via the `schwab` CLI (../SchwabMCP/schwab-cli).
+
+Replaces the yfinance loader in run_live_screener.py. The screening logic is
+unchanged: it still comes from risk_reversal_screener (OptionContract,
+ScreenerConfig, SkewHistoryRow, screen_bullish_risk_reversals).
+
+Prereqs:
+  * `schwab auth login ...` done (access token refreshes automatically; the
+    refresh token lasts ~7 days, after which you must log in again).
+  * SCHWAB_APP_KEY / SCHWAB_APP_SECRET exported.
+
+Usage:
+  python monitor_risk_reversals.py                       # defaults
+  python monitor_risk_reversals.py -t AAPL,NVDA -i 120   # custom tickers / 2 min
+  python monitor_risk_reversals.py --once                # single pass
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import os
+import shutil
+import signal
+import subprocess
+import sys
+import time
+from datetime import date, datetime, timedelta
+from pathlib import Path
+from typing import Iterable, Optional
+
+from risk_reversal_screener import (
+    OptionContract,
+    ScreenerConfig,
+    SkewHistoryRow,
+    screen_bullish_risk_reversals,
+)
+
+DEFAULT_SCHWAB_BIN = (
+    Path(__file__).resolve().parent.parent / "SchwabMCP" / "schwab-cli" / ".venv" / "bin" / "schwab"
+)
+
+# Exit-code meanings from the schwab CLI that should stop the monitor.
+EXIT_AUTH = 3
+EXIT_RATE_LIMITED = 7
+
+
+class SchwabError(RuntimeError):
+    def __init__(self, code: str, message: str, exit_code: int):
+        super().__init__(f"{code}: {message}")
+        self.code = code
+        self.exit_code = exit_code
+
+
+# --------------------------------------------------------------------------- #
+# Schwab CLI wrapper
+# --------------------------------------------------------------------------- #
+def resolve_schwab_bin(explicit: Optional[str]) -> str:
+    for cand in (explicit, os.environ.get("SCHWAB_BIN"), str(DEFAULT_SCHWAB_BIN), shutil.which("schwab")):
+        if cand and Path(cand).exists():
+            return str(cand)
+    sys.exit("Could not find the `schwab` CLI. Pass --schwab-bin or set SCHWAB_BIN.")
+
+
+def run_schwab(schwab_bin: str, *args: str, timeout: int = 60) -> dict:
+    """Run a schwab command and return the envelope's `result`."""
+    proc = subprocess.run(
+        [schwab_bin, *args, "--format", "json", "--quiet"],
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+        env={**os.environ, "LLM": "true"},  # never prompt interactively
+    )
+    try:
+        env = json.loads(proc.stdout)
+    except json.JSONDecodeError:
+        raise SchwabError("BAD_OUTPUT", (proc.stderr or proc.stdout)[:300], proc.returncode or 1)
+    if not env.get("ok"):
+        err = env.get("error") or {}
+        raise SchwabError(err.get("code", "UNKNOWN"), err.get("message", ""), proc.returncode)
+    return env["result"]
+
+
+# --------------------------------------------------------------------------- #
+# Data loading
+# --------------------------------------------------------------------------- #
+def _f(val, default: float = 0.0) -> float:
+    try:
+        x = float(val)
+    except (TypeError, ValueError):
+        return default
+    return default if math.isnan(x) else x
+
+
+def fetch_dividend_yields(schwab_bin: str, tickers: list[str]) -> dict[str, float]:
+    """Best-effort dividend yields (fraction). Falls back to 0.0 on any problem."""
+    out = {t: 0.0 for t in tickers}
+    try:
+        res = run_schwab(schwab_bin, "quote", "list", "--symbols", ",".join(tickers), "--fields", "fundamental")
+        for sym, body in res.items():
+            dy = (body.get("fundamental") or {}).get("divYield")
+            if dy is not None and sym.upper() in out:
+                out[sym.upper()] = _f(dy) / 100.0  # Schwab reports percent
+    except Exception as exc:  # noqa: BLE001 - non-critical
+        print(f"[WARN] dividend yield lookup failed, using 0: {exc}", file=sys.stderr)
+    return out
+
+
+def fetch_schwab_contracts(
+    schwab_bin: str,
+    tickers: Iterable[str],
+    as_of: date,
+    cfg: ScreenerConfig,
+    div_yields: dict[str, float],
+    include_schwab_iv: bool = False,
+) -> list[OptionContract]:
+    """
+    One option-chain call per ticker, restricted to the configured DTE window.
+    iv is left None by default so the screener computes it consistently from
+    mid prices, matching the yfinance version's behaviour.
+    """
+    contracts: list[OptionContract] = []
+    from_date = (as_of + timedelta(days=cfg.min_dte)).isoformat()
+    to_date = (as_of + timedelta(days=cfg.max_dte)).isoformat()
+
+    for symbol in tickers:
+        try:
+            chain = run_schwab(
+                schwab_bin, "option-chain", "get",
+                "--symbol", symbol,
+                "--contract-type", "ALL",
+                "--from-date", from_date,
+                "--to-date", to_date,
+                timeout=120,
+            )
+        except SchwabError as exc:
+            if exc.exit_code in (EXIT_AUTH, EXIT_RATE_LIMITED):
+                raise
+            print(f"[WARN] {symbol}: {exc}", file=sys.stderr)
+            continue
+
+        if chain.get("status") not in (None, "SUCCESS"):
+            print(f"[SKIP] {symbol}: chain status {chain.get('status')}")
+            continue
+
+        underlying = chain.get("underlying") or {}
+        spot = _f(underlying.get("mark")) or _f(underlying.get("last")) or _f(chain.get("underlyingPrice"))
+        if spot <= 0:
+            print(f"[SKIP] {symbol}: could not determine spot price")
+            continue
+
+        for opt_type, key in (("CALL", "callExpDateMap"), ("PUT", "putExpDateMap")):
+            for exp_key, strikes in (chain.get(key) or {}).items():
+                # keys look like "2027-03-19:84"
+                exp_date = date.fromisoformat(exp_key.split(":")[0])
+                if not (cfg.min_dte <= (exp_date - as_of).days <= cfg.max_dte):
+                    continue
+                for quotes in strikes.values():
+                    for q in quotes:
+                        if q.get("isNonStandard") or q.get("isMini"):
+                            continue
+                        bid, ask = _f(q.get("bidPrice")), _f(q.get("askPrice"))
+                        if bid <= 0 or ask <= 0 or ask < bid:
+                            continue
+                        iv = None
+                        if include_schwab_iv:
+                            v = _f(q.get("volatility"), 0.0)
+                            if v > 0:
+                                iv = v / 100.0  # Schwab reports percent
+                        contracts.append(
+                            OptionContract(
+                                ticker=symbol.upper(),
+                                spot=spot,
+                                expiry=exp_date,
+                                option_type=opt_type,
+                                strike=_f(q.get("strikePrice")),
+                                bid=bid,
+                                ask=ask,
+                                open_interest=int(_f(q.get("openInterest"))),
+                                volume=int(_f(q.get("totalVolume"))),
+                                iv=iv,
+                                dividend_yield=div_yields.get(symbol.upper(), 0.0),
+                            )
+                        )
+    return contracts
+
+
+# --------------------------------------------------------------------------- #
+# Monitoring loop
+# --------------------------------------------------------------------------- #
+def market_is_open(schwab_bin: str) -> bool:
+    """True if the equity-options market is open now (fails open on errors)."""
+    try:
+        res = run_schwab(schwab_bin, "market-hours", "get", "--market", "option")
+        for product in res.values():
+            for info in product.values():
+                if not info.get("isOpen"):
+                    continue
+                for sess in (info.get("sessionHours") or {}).get("regularMarket", []):
+                    start = datetime.fromisoformat(sess["start"])
+                    end = datetime.fromisoformat(sess["end"])
+                    if start <= datetime.now(start.tzinfo) <= end:
+                        return True
+        return False
+    except Exception as exc:  # noqa: BLE001
+        print(f"[WARN] market-hours check failed, assuming open: {exc}", file=sys.stderr)
+        return True
+
+
+def find_strike_columns(columns) -> tuple[Optional[str], Optional[str]]:
+    """Guess the call-strike and put-strike columns of the screener output."""
+    call = put = None
+    for c in columns:
+        lc = str(c).lower()
+        if "strike" not in lc:
+            continue
+        if "call" in lc and call is None:
+            call = c
+        elif "put" in lc and put is None:
+            put = c
+    return call, put
+
+
+def format_results(df, max_strike_diff: float, color: bool) -> str:
+    """Render results; rows with |call strike - put strike| < max_strike_diff are highlighted."""
+    call_col, put_col = find_strike_columns(df.columns)
+    lines = df.to_string(index=False).split("\n")
+    if call_col is None or put_col is None:
+        print(f"[WARN] could not find call/put strike columns in {list(df.columns)}; no highlighting",
+              file=sys.stderr)
+        return "\n".join(lines)
+    diffs = (df[call_col].astype(float) - df[put_col].astype(float)).abs().tolist()
+    out = [lines[0] + "   strike_diff"]  # header
+    for line, diff in zip(lines[1:], diffs):
+        if diff < max_strike_diff:
+            text = f"{line}   {diff:.2f} <<< NARROW"
+            out.append(f"\033[1;97;42m{text}\033[0m" if color else text)
+        else:
+            out.append(f"{line}   {diff:.2f}")
+    return "\n".join(out)
+
+
+def row_key(row) -> tuple:
+    """Identity of an opportunity, used to alert only on new ones."""
+    d = row._asdict() if hasattr(row, "_asdict") else dict(row)
+    return tuple(str(d[k]) for k in sorted(d) if any(s in k.lower() for s in ("ticker", "expiry", "strike")))
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("-t", "--tickers", default="AAPL,NVDA,TSLA,MSFT")
+    ap.add_argument("-i", "--interval", type=int, default=300, help="seconds between scans (default 300)")
+    ap.add_argument("--once", action="store_true", help="scan once and exit")
+    ap.add_argument("--ignore-market-hours", action="store_true", help="scan even when the market is closed")
+    ap.add_argument("--top", type=int, default=25, help="rows to display")
+    ap.add_argument("--max-strike-diff", type=float, default=50.0,
+                    help="highlight results where |call strike - put strike| is below this (default 50)")
+    ap.add_argument("--no-color", action="store_true", help="disable ANSI highlighting (marker text still shown)")
+    ap.add_argument("--schwab-bin", default=None)
+    ap.add_argument("--use-schwab-iv", action="store_true", help="pass Schwab's IV instead of recomputing")
+    ap.add_argument("--log", default=None, help="append new opportunities to this JSONL file")
+    args = ap.parse_args()
+
+    schwab_bin = resolve_schwab_bin(args.schwab_bin)
+    tickers = [t.strip().upper() for t in args.tickers.split(",") if t.strip()]
+
+    cfg = ScreenerConfig(
+        min_dte=90,
+        max_dte=270,
+        min_open_interest=250,
+        min_volume=50,
+        max_spread_pct_of_mid=0.15,
+        max_natural_net_debit=0.50,
+        max_mid_abs_diff=0.25,
+        risk_free_rate=0.04,
+    )
+    skew_history: list[SkewHistoryRow] = []
+
+    stop = False
+
+    def _stop(*_):
+        nonlocal stop
+        stop = True
+        print("\nStopping after current step...")
+
+    signal.signal(signal.SIGINT, _stop)
+    signal.signal(signal.SIGTERM, _stop)
+
+    seen: set[tuple] = set()
+    div_yields: dict[str, float] = {}
+    div_day: Optional[date] = None
+    backoff = 0
+
+    print(f"Monitoring {tickers} every {args.interval}s via {schwab_bin}. Ctrl-C to stop.")
+    while not stop:
+        now = datetime.now()
+        as_of = date.today()
+        wait = args.interval
+        try:
+            if not args.once and not args.ignore_market_hours and not market_is_open(schwab_bin):
+                print(f"[{now:%H:%M:%S}] market closed; sleeping")
+                wait = max(args.interval, 300)
+            else:
+                if div_day != as_of:  # refresh once per day
+                    div_yields, div_day = fetch_dividend_yields(schwab_bin, tickers), as_of
+                contracts = fetch_schwab_contracts(
+                    schwab_bin, tickers, as_of, cfg, div_yields, include_schwab_iv=args.use_schwab_iv
+                )
+                results = screen_bullish_risk_reversals(contracts, skew_history, as_of=as_of, cfg=cfg)
+                backoff = 0
+                if results.empty:
+                    print(f"[{now:%H:%M:%S}] {len(contracts)} contracts scanned; no matches")
+                else:
+                    keys = [row_key(r) for r in results.itertuples(index=False)]
+                    new_mask = [k not in seen for k in keys]
+                    new = results[new_mask]
+                    seen.update(keys)
+                    print(f"[{now:%H:%M:%S}] {len(contracts)} contracts scanned; "
+                          f"{len(results)} matches, {len(new)} new")
+                    if len(new):
+                        print("\a" + format_results(new.head(args.top), args.max_strike_diff, not args.no_color))
+                        if args.log:
+                            with open(args.log, "a") as fh:
+                                for rec in new.to_dict("records"):
+                                    fh.write(json.dumps({"ts": now.isoformat(), **rec}, default=str) + "\n")
+        except SchwabError as exc:
+            if exc.exit_code == EXIT_AUTH:
+                print(f"[FATAL] Schwab auth problem ({exc}). Run `schwab auth login` and restart.", file=sys.stderr)
+                return 3
+            backoff = min(backoff * 2 or 30, 600)
+            wait = backoff
+            print(f"[WARN] {exc}; retrying in {wait}s", file=sys.stderr)
+        except subprocess.TimeoutExpired:
+            print("[WARN] schwab command timed out; will retry next cycle", file=sys.stderr)
+
+        if args.once:
+            break
+        # Interruptible sleep
+        end = time.monotonic() + wait
+        while not stop and time.monotonic() < end:
+            time.sleep(1)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
