@@ -59,6 +59,8 @@ class SchwabError(RuntimeError):
 # Schwab CLI wrapper
 # --------------------------------------------------------------------------- #
 def resolve_schwab_bin(explicit: Optional[str]) -> str:
+    if explicit and not Path(explicit).exists():
+        sys.exit(f"--schwab-bin {explicit} does not exist.")
     for cand in (explicit, os.environ.get("SCHWAB_BIN"), str(DEFAULT_SCHWAB_BIN), shutil.which("schwab")):
         if cand and Path(cand).exists():
             return str(cand)
@@ -73,6 +75,7 @@ def run_schwab(schwab_bin: str, *args: str, timeout: int = 60) -> dict:
         text=True,
         timeout=timeout,
         env={**os.environ, "LLM": "true"},  # never prompt interactively
+        start_new_session=True,  # Ctrl-C must not kill an in-flight request; we stop between calls
     )
     try:
         env = json.loads(proc.stdout)
@@ -146,8 +149,12 @@ def fetch_schwab_contracts(
             print(f"[SKIP] {symbol}: chain status {chain.get('status')}")
             continue
 
-        underlying = chain.get("underlying") or {}
-        spot = _f(underlying.get("mark")) or _f(underlying.get("last")) or _f(chain.get("underlyingPrice"))
+        underlying = chain.get("underlying") or {}  # often null unless the underlying quote is requested
+        spot = _f(chain.get("underlyingPrice")) or _f(underlying.get("mark")) or _f(underlying.get("last"))
+        # Chain-level dividendYield is a percent (0.315 = 0.315%); prefer it over the separate quote lookup.
+        chain_dy = chain.get("dividendYield")
+        if chain_dy is not None:
+            div_yields[symbol.upper()] = _f(chain_dy) / 100.0
         if spot <= 0:
             print(f"[SKIP] {symbol}: could not determine spot price")
             continue
@@ -162,7 +169,8 @@ def fetch_schwab_contracts(
                     for q in quotes:
                         if q.get("isNonStandard") or q.get("isMini"):
                             continue
-                        bid, ask = _f(q.get("bidPrice")), _f(q.get("askPrice"))
+                        bid = _f(q.get("bid", q.get("bidPrice")))
+                        ask = _f(q.get("ask", q.get("askPrice")))
                         if bid <= 0 or ask <= 0 or ask < bid:
                             continue
                         # Schwab's market-quoted IV (percent; <=0 or NaN means unavailable). Always
@@ -193,18 +201,18 @@ def fetch_schwab_contracts(
 # Monitoring loop
 # --------------------------------------------------------------------------- #
 def market_is_open(schwab_bin: str) -> bool:
-    """True if the equity-options market is open now (fails open on errors)."""
+    """True if the equity-options regular session is open right now (fails open on errors)."""
     try:
-        res = run_schwab(schwab_bin, "market-hours", "get", "--market", "option")
-        for product in res.values():
-            for info in product.values():
-                if not info.get("isOpen"):
-                    continue
-                for sess in (info.get("sessionHours") or {}).get("regularMarket", []):
-                    start = datetime.fromisoformat(sess["start"])
-                    end = datetime.fromisoformat(sess["end"])
-                    if start <= datetime.now(start.tzinfo) <= end:
-                        return True
+        # `market-hours get --market option` is rejected by Schwab; `list` works.
+        res = run_schwab(schwab_bin, "market-hours", "list", "--markets", "option")
+        info = (res.get("option") or {}).get("EQO") or {}  # equity options only (not index options)
+        if not info.get("isOpen"):
+            return False
+        for sess in (info.get("sessionHours") or {}).get("regularMarket", []):
+            start = datetime.fromisoformat(sess["start"])
+            end = datetime.fromisoformat(sess["end"])
+            if start <= datetime.now(start.tzinfo) <= end:
+                return True
         return False
     except Exception as exc:  # noqa: BLE001
         print(f"[WARN] market-hours check failed, assuming open: {exc}", file=sys.stderr)
@@ -313,6 +321,8 @@ def main() -> int:
                 contracts = fetch_schwab_contracts(
                     schwab_bin, tickers, as_of, cfg, div_yields, include_schwab_iv=args.use_schwab_iv
                 )
+                if stop:  # interrupted mid-scan: discard the partial result
+                    break
                 results = screen_bullish_risk_reversals(contracts, skew_history, as_of=as_of, cfg=cfg)
                 backoff = 0
                 if results.empty:
