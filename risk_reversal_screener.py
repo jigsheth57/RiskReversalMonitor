@@ -66,6 +66,7 @@ class ScreenerConfig:
     max_natural_net_debit: float = 0.50  # call ask - put bid, per share
     max_mid_abs_diff: float = 0.25  # |call mid - put mid|, per share
     risk_free_rate: float = 0.04
+    max_strike_distance_pct: float = 0.15  # each leg's strike within this fraction of spot (0.15 = 15%)
     min_abs_delta: float = 0.10  # each leg's |delta| must be in [min, max]
     max_abs_delta: float = 0.45
     min_skew_history: int = 20  # rows needed before a skew percentile is reported
@@ -219,7 +220,8 @@ def screen_bullish_risk_reversals(
     """
     Rules, applied per (ticker, expiry):
       1. Expiry within [min_dte, max_dte] days of as_of.
-      2. Call leg is OTM (strike > spot); put leg is OTM (strike < spot).
+      2. Call leg is OTM (strike > spot); put leg is OTM (strike < spot); each strike is within
+         max_strike_distance_pct of spot.
       3. Each leg: open interest >= min_open_interest, volume >= min_volume,
          (ask-bid)/mid <= max_spread_pct_of_mid, |delta| in [min_abs_delta, max_abs_delta]
          (delta from Black-Scholes using IV solved from the mid price).
@@ -245,6 +247,8 @@ def screen_bullish_risk_reversals(
         quoted.setdefault((c.ticker, c.expiry), []).append(c)
         otm = (c.option_type == "CALL" and c.strike > c.spot) or (c.option_type == "PUT" and c.strike < c.spot)
         if not otm:
+            continue
+        if abs(c.strike - c.spot) / c.spot > cfg.max_strike_distance_pct:
             continue
         if c.open_interest < cfg.min_open_interest or c.volume < cfg.min_volume:
             continue

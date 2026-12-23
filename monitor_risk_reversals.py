@@ -267,6 +267,8 @@ def main() -> int:
     ap.add_argument("--top", type=int, default=25, help="rows to display")
     ap.add_argument("--max-strike-diff", type=float, default=50.0,
                     help="highlight results where |call strike - put strike| is below this (default 50)")
+    ap.add_argument("--max-distance-pct", type=float, default=15.0,
+                    help="each leg's strike must be within this %% of spot (default 15)")
     ap.add_argument("--no-color", action="store_true", help="disable ANSI highlighting (marker text still shown)")
     ap.add_argument("--schwab-bin", default=None)
     ap.add_argument("--atm-iv-source", choices=["auto", "quoted", "calculated"], default="auto",
@@ -288,6 +290,7 @@ def main() -> int:
         max_mid_abs_diff=0.25,
         risk_free_rate=0.04,
         atm_iv_source=args.atm_iv_source,
+        max_strike_distance_pct=args.max_distance_pct / 100.0,
     )
     skew_history: list[SkewHistoryRow] = []
 

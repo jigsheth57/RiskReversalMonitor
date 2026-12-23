@@ -19,6 +19,7 @@ How it works, per scan:
 | File | Purpose |
 |---|---|
 | `monitor_risk_reversals.py` | Continuous monitor (Schwab data). Run this. |
+| `USER_GUIDE.md` | All command-line options, run recipes, output columns, troubleshooting. |
 | `risk_reversal_screener.py` | Screening logic (`OptionContract`, `ScreenerConfig`, `SkewHistoryRow`, `screen_bullish_risk_reversals`). Included in this repo. |
 
 ## Screener rules
@@ -33,7 +34,7 @@ How it works, per scan:
 
 **Pairing rules (`screen_bullish_risk_reversals`)**, applied per ticker and expiry:
 
-1. Call leg is out of the money (strike > spot); put leg is out of the money (strike < spot).
+1. Call leg is out of the money (strike > spot); put leg is out of the money (strike < spot). Each strike must also be within `max_strike_distance_pct` of spot (default 15%).
 2. Each leg passes the liquidity and quality checks below.
 3. Natural net debit (buy call at ask, sell put at bid) is at most `max_natural_net_debit`.
 4. Call mid and put mid differ by at most `max_mid_abs_diff` ("net even" at mid prices).
@@ -61,6 +62,7 @@ How it works, per scan:
 | `max_natural_net_debit` | 0.50 | Call ask − put bid, per share, must be at most this |
 | `max_mid_abs_diff` | 0.25 | \|call mid − put mid\| must be at most this |
 | `risk_free_rate` | 0.04 | Used for Black-Scholes IV and delta |
+| `max_strike_distance_pct` | 0.15 | Each leg's strike must be within this fraction of spot (0.15 = 15%) |
 | `min_abs_delta` / `max_abs_delta` | 0.10 / 0.45 | Each leg's \|delta\| must be in this range (my addition; adjust to taste) |
 | `min_put_skew_premium` | 0.0 | Sold put's skew premium (market mid − price at flat ATM IV) must exceed this, per share |
 | `min_net_skew_edge` | 0.0 | Put skew premium − call skew premium must exceed this, per share |
@@ -155,39 +157,14 @@ You should see a line like `[12:34:56] 1840 contracts scanned; 3 matches, 3 new`
 python monitor_risk_reversals.py
 ```
 
-Stop with Ctrl-C.
+Stop with Ctrl-C. See the [User Guide](USER_GUIDE.md) for options.
 
-### Options
+### More options
 
-| Flag | Default | Description |
-|---|---|---|
-| `-t, --tickers` | `AAPL,NVDA,TSLA,MSFT` | Comma-separated symbols |
-| `-i, --interval` | `300` | Seconds between scans |
-| `--once` | off | Scan once and exit |
-| `--ignore-market-hours` | off | Scan even when the options market is closed (otherwise it sleeps) |
-| `--top` | `25` | Max rows printed per scan |
-| `--log FILE` | none | Append each new opportunity to a JSONL file |
-| `--max-strike-diff` | `50` | Highlight results where \|call strike − put strike\| is below this many dollars |
-| `--no-color` | off | Disable ANSI color highlighting (the `<<< NARROW` marker is still shown) |
-| `--atm-iv-source` | `auto` | Flat ATM IV for the skew rule: `auto` (Schwab-quoted, else calculated), `quoted`, or `calculated` |
-| `--use-schwab-iv` | off | Use Schwab's IV instead of recomputing from mid prices |
-| `--schwab-bin PATH` | auto | Path to the `schwab` executable |
-
-Example:
+Every flag (tickers, interval, distance and strike-difference limits, ATM IV source, logging and more), run recipes, the output columns and troubleshooting are in the **[User Guide](USER_GUIDE.md)**. For example:
 
 ```bash
-python monitor_risk_reversals.py -t SPY,QQQ,AMD -i 120 --log hits.jsonl
+python monitor_risk_reversals.py -t SPY,QQQ,AMD -i 120 --max-distance-pct 10 --log hits.jsonl
 ```
-
-### Troubleshooting
-
-| Symptom | Fix |
-|---|---|
-| `Could not find the schwab CLI` | Do step 1, or pass `--schwab-bin` / set `SCHWAB_BIN` |
-| `Schwab auth problem` and exit | Log in again (step 3) |
-| `ModuleNotFoundError: pandas` | Activate the project venv and `pip install pandas` |
-| `RATE_LIMITED` warnings | Increase `--interval` or reduce tickers |
-| No scans, "market closed" | Expected outside market hours; use `--ignore-market-hours` to test |
-| Always zero matches | Loosen the thresholds above; verify with `--once --ignore-market-hours` |
 
 > Disclaimer: unofficial tooling, not financial advice. Verify any trade idea independently.
