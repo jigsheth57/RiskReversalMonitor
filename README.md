@@ -20,6 +20,7 @@ How it works, per scan:
 |---|---|
 | `monitor_risk_reversals.py` | Continuous monitor (Schwab data). Run this. |
 | `etf_watchlist.py` | Builds a daily watchlist from the top holdings of ETFs (QQQ and SPY by default) via Yahoo Finance. Used by `--etf-watchlist`. |
+| `rr_top.py` | `top`-style live viewer for the monitor's `--log` file. See the User Guide. |
 | `USER_GUIDE.md` | All command-line options, run recipes, output columns, troubleshooting. |
 | `risk_reversal_screener.py` | Screening logic (`OptionContract`, `ScreenerConfig`, `SkewHistoryRow`, `screen_bullish_risk_reversals`). Included in this repo. |
 
@@ -80,7 +81,8 @@ How it works, per scan:
 
 **Behavior notes:**
 
-- Only opportunities not already shown in the current run are printed (and logged), and the terminal beeps when there are new ones. Restarting resets this memory.
+- Only opportunities not already shown in the current run are printed. With `--log`, every scan and all of its matches are written to a JSONL file, which `rr_top.py` displays live.
+- The terminal output shows new opportunities only, and the terminal beeps when there are new ones. Restarting resets this memory.
 - `--etf-watchlist` monitors the de-duplicated top 10 holdings of QQQ and SPY (at most 20 symbols), refreshed once a day.
 - Each scan makes one option-chain call per ticker. Keep the interval and ticker list modest to avoid Schwab rate limits; the monitor backs off automatically on errors.
 - Dividend yield is taken from each ticker's option chain on every scan; if it is missing, 0 is used.

@@ -288,6 +288,24 @@ def resolve_tickers(args, previous: Optional[list[str]] = None) -> list[str]:
     return list(dict.fromkeys(out))
 
 
+def write_scan_log(path: str, now: datetime, interval: int, tickers: list[str], n_contracts: int,
+                   results, is_new: list[bool]) -> None:
+    """
+    Append one scan record and one hit record per current match to a JSONL file.
+    Every scan is logged (not only new hits) so a viewer such as rr_top.py can show live data.
+      {"type":"scan","scan_id":...,"ts":...,"interval":...,"tickers":N,"contracts":N,"matches":N}
+      {"type":"hit","scan_id":...,"ts":...,"new":bool, ...all output columns...}
+    """
+    scan_id = now.isoformat()
+    lines = [json.dumps({"type": "scan", "scan_id": scan_id, "ts": scan_id, "interval": interval,
+                         "tickers": len(tickers), "contracts": n_contracts, "matches": len(results)})]
+    for rec, new_flag in zip(results.to_dict("records"), is_new):
+        lines.append(json.dumps({"type": "hit", "scan_id": scan_id, "ts": scan_id, "new": new_flag, **rec},
+                                default=str))
+    with open(path, "a") as fh:
+        fh.write("\n".join(lines) + "\n")
+
+
 def row_key(row) -> tuple:
     """Identity of an opportunity, used to alert only on new ones."""
     d = row._asdict() if hasattr(row, "_asdict") else dict(row)
@@ -321,7 +339,7 @@ def main() -> int:
     ap.add_argument("--solve-iv", action="store_true",
                     help="solve each leg's IV from its mid price instead of using Schwab's quoted IV "
                          "(Schwab's IV is the default; mid-price solving is the fallback when it is missing)")
-    ap.add_argument("--log", default=None, help="append new opportunities to this JSONL file")
+    ap.add_argument("--log", default=None, help="append every scan (a scan record plus all current matches, flagged new or not) to this JSONL file; view live with rr_top.py")
     args = ap.parse_args()
 
     schwab_bin = resolve_schwab_bin(args.schwab_bin)
@@ -386,21 +404,19 @@ def main() -> int:
                     break
                 results = screen_bullish_risk_reversals(contracts, skew_history, as_of=as_of, cfg=cfg)
                 backoff = 0
+                keys = [row_key(r) for r in results.itertuples(index=False)]
+                is_new = [k not in seen for k in keys]
+                seen.update(keys)
+                new = results[is_new] if len(results) else results
                 if results.empty:
                     print(f"[{now:%H:%M:%S}] {len(contracts)} contracts scanned; no matches")
                 else:
-                    keys = [row_key(r) for r in results.itertuples(index=False)]
-                    new_mask = [k not in seen for k in keys]
-                    new = results[new_mask]
-                    seen.update(keys)
                     print(f"[{now:%H:%M:%S}] {len(contracts)} contracts scanned; "
                           f"{len(results)} matches, {len(new)} new")
                     if len(new):
                         print("\a" + format_results(new.head(args.top), args.max_strike_diff, not args.no_color))
-                        if args.log:
-                            with open(args.log, "a") as fh:
-                                for rec in new.to_dict("records"):
-                                    fh.write(json.dumps({"ts": now.isoformat(), **rec}, default=str) + "\n")
+                if args.log:
+                    write_scan_log(args.log, now, args.interval, tickers, len(contracts), results, is_new)
         except SchwabError as exc:
             if exc.exit_code == EXIT_AUTH:
                 print(f"[FATAL] Schwab auth problem ({exc}). Run `schwab auth login` and restart.", file=sys.stderr)

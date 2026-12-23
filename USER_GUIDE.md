@@ -21,7 +21,7 @@ python monitor_risk_reversals.py [options]
 | `--once` | off | Scan one time and exit (also skips the market-hours check) |
 | `--ignore-market-hours` | off | Keep scanning when the options market is closed |
 | `--top N` | `25` | Maximum rows printed per scan |
-| `--log FILE` | none | Append each new opportunity to a JSONL file |
+| `--log FILE` | none | Append every scan (scan record plus all current matches) to a JSONL file; watch it live with `rr_top.py` |
 | `--max-strike-diff DOLLARS` | `50` | Highlight rows where \|call strike − put strike\| is below this |
 | `--max-distance-pct PERCENT` | `15` | Each leg's strike must be within this percent of spot |
 | `--atm-iv-source {auto,quoted,calculated}` | `auto` | Where the flat ATM IV for the skew rule comes from |
@@ -67,7 +67,7 @@ Blank lines are ignored, `#` starts a comment, case does not matter, and duplica
 
 **`--max-strike-diff`**: highlights (it does not filter) any pair whose call and put strikes are less than this many dollars apart. Highlighted rows show in bold white on green and end with `<<< NARROW`. Every printed row also gets a `strike_diff` value.
 
-**`--top`**: caps the rows printed in one scan. Rows are already sorted best first (largest `net_skew_edge`), so this shows the best N. It only limits what is printed; `--log` records every new opportunity.
+**`--top`**: caps the rows printed in one scan. Rows are already sorted best first (largest `net_skew_edge`), so this shows the best N. It only limits what is printed; `--log` records every match.
 
 **`--no-color`**: use when output goes to a file or a terminal that shows escape codes as junk. The `<<< NARROW` text marker still appears.
 
@@ -87,19 +87,54 @@ The `atm_iv_source` column in the output shows which was used. If Schwab's quote
 
 ### Output and logging
 
-**`--log FILE`**: appends one JSON object per new opportunity, with a `ts` timestamp plus every output column. Dates are written as text. Example reading it back:
+**`--log FILE`**: appends to a JSONL file after every scan: one `scan` record (`scan_id`, `ts`, `interval`, `tickers`, `contracts`, `matches`), then one `hit` record for **every current match** with the same `scan_id`, a `new` true/false flag, and every output column. Dates are written as text. Scans with no matches still write the scan record, which is how a viewer knows the monitor is alive. The file grows with every scan (about 20 lines per scan for a 20-symbol list), so rotate or delete it now and then. Reading it back:
 
 ```bash
-python -c "import json; [print(r['ticker'], r['call_strike'], r['put_strike'], r['net_skew_edge']) for r in map(json.loads, open('hits.jsonl'))]"
+python -c "import json; [print(r['ticker'], r['call_strike'], r['put_strike'], r['net_skew_edge']) for r in map(json.loads, open('hits.jsonl')) if r['type']=='hit' and r['new']]"
 ```
 
-An opportunity counts as new the first time its ticker, expiry and strikes appear in the current run. Restarting the monitor starts the memory over, so earlier hits can be logged again.
+An opportunity counts as new the first time its ticker, expiry and strikes appear in the current run. Restarting the monitor starts the memory over, so earlier hits can be flagged new again. To watch the log live, use `rr_top.py` (below).
+
 
 **Console output**: each scan prints one status line, for example `[17:10:16] 730 contracts scanned; 1 matches, 1 new`, then a table of the new rows only. The terminal bell sounds when there are new rows.
 
 ### Schwab CLI location
 
 **`--schwab-bin`**: path to the `schwab` executable. If omitted, the monitor tries the `SCHWAB_BIN` environment variable, then `../SchwabMCP/schwab-cli/.venv/bin/schwab`, then `schwab` on your PATH. A path you pass explicitly that does not exist is an error.
+
+## Live view: rr_top
+
+`rr_top.py` is a `top`-style viewer for the monitor's `--log` file. Run the monitor with `--log hits.jsonl` in one terminal and the viewer in another:
+
+```bash
+python rr_top.py hits.jsonl
+```
+
+It reads only new lines appended to the file (about once a second), so it stays light, and it needs no dependencies beyond the Python standard library. It shows one row per opportunity (ticker, expiry, call strike, put strike) with the latest numbers from the most recent scan in which it matched.
+
+| Column | Meaning |
+|---|---|
+| `ST` | `NEW` first seen in the latest scan; `LIVE` matching in the latest scan; `gone` matched earlier but not in the latest scan |
+| `TICKER` ... `PUT K`, `GAP` | Underlying, expiry, days to expiry, spot, strikes, and \|call strike − put strike\| |
+| `NET(mid)`, `NAT` | Call mid − put mid, and call ask − put bid (per share) |
+| `EDGE` | Current `net_skew_edge` |
+| `dEDGE` | Change in `EDGE` since the opportunity was first seen |
+| `C_IV`, `P_IV`, `ATM` | Call IV, put IV, flat ATM IV |
+| `SEEN` | How long ago it was first seen |
+
+The header line shows the file, the time of the last scan and how long ago it was, ticker and contract counts, live and gone counts, and the sort order. If the last scan is older than twice the scan interval plus 30 seconds, it shows `STALE` in red: the monitor has stopped, is sleeping with the market closed, or is failing.
+
+Rows with a strike gap under `--max-strike-diff` (default 50) are green, and new rows are yellow. Gone rows are hidden at first and dim when shown.
+
+| Key | Action |
+|---|---|
+| `q` | Quit |
+| `s` | Cycle the sort column: edge, ticker, gap, dte, net, dEDGE, age |
+| `r` | Reverse the sort |
+| `a` | Show or hide gone rows |
+| `space` | Pause or resume reading the file |
+
+Options: `--refresh SECONDS` (file check interval, default 1), `--max-strike-diff DOLLARS` (default 50), `--show-gone` (start with gone rows visible), `--plain` (print the table once and exit; also used automatically when output is not a terminal, so you can pipe or redirect it). Rows that don't fit the window are cut off at the bottom with a count, so enlarge the terminal to see them all. Older log files from before this change have no scan records; their hits still load and are treated as one-off hits.
 
 ## Run recipes
 
@@ -116,6 +151,7 @@ An opportunity counts as new the first time its ticker, expiry and strikes appea
 | Index ETFs, scan every 2 minutes | `python monitor_risk_reversals.py -t SPY,QQQ,IWM -i 120` |
 | Only near-the-money structures | `python monitor_risk_reversals.py --max-distance-pct 8` |
 | Allow wide structures, highlight tight ones | `python monitor_risk_reversals.py --max-distance-pct 25 --max-strike-diff 30` |
+| Record every scan to a file, then watch it in a second terminal | `python monitor_risk_reversals.py --log hits.jsonl` and `python rr_top.py hits.jsonl` |
 | Record every hit to a file | `python monitor_risk_reversals.py --log hits.jsonl --no-color` |
 | Use calculated ATM IV only | `python monitor_risk_reversals.py --atm-iv-source calculated` |
 | Show only the top 5 rows | `python monitor_risk_reversals.py --top 5` |
