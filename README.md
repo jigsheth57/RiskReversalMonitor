@@ -19,37 +19,45 @@ How it works, per scan:
 | File | Purpose |
 |---|---|
 | `monitor_risk_reversals.py` | Continuous monitor (Schwab data). Run this. |
-| `risk_reversal_screener.py` | Screening logic (`OptionContract`, `ScreenerConfig`, `SkewHistoryRow`, `screen_bullish_risk_reversals`). **Must be in this folder; not currently present.** |
+| `risk_reversal_screener.py` | Screening logic (`OptionContract`, `ScreenerConfig`, `SkewHistoryRow`, `screen_bullish_risk_reversals`). Included in this repo. |
 
 ## Screener rules
 
-> **Status: partly documented.** `risk_reversal_screener.py` is not in this folder, so the exact selection and ranking logic could not be read. Rows marked *(unverified)* are my interpretation of the `ScreenerConfig` parameter names. Update this section against the real module.
+> `risk_reversal_screener.py` was written for this project (the original was not available), so these rules are exactly what the code does.
 
-**Input filtering (in `monitor_risk_reversals.py`, verified):**
+**Input filtering (in `monitor_risk_reversals.py`):**
 
 1. Expiry must be within `min_dte`–`max_dte` days (default 90–270).
 2. A contract needs `bid > 0`, `ask > 0` and `ask >= bid`.
 3. Mini and non-standard options are skipped.
 
-**Screener thresholds (`ScreenerConfig`, set in `main()` of `monitor_risk_reversals.py`):**
+**Pairing rules (`screen_bullish_risk_reversals`)**, applied per ticker and expiry:
 
-| Parameter | Default | Rule *(unverified interpretation)* |
+1. Call leg is out of the money (strike > spot); put leg is out of the money (strike < spot).
+2. Each leg passes the liquidity and quality checks below.
+3. Natural net debit (buy call at ask, sell put at bid) is at most `max_natural_net_debit`.
+4. Call mid and put mid differ by at most `max_mid_abs_diff` ("net even" at mid prices).
+5. Every call/put combination that passes is returned, sorted by smallest |mid net debit|, then natural net debit.
+
+**Thresholds (`ScreenerConfig`, set in `main()` of `monitor_risk_reversals.py`):**
+
+| Parameter | Default | Rule |
 |---|---|---|
 | `min_dte` / `max_dte` | 90 / 270 | Legs must expire inside this window |
 | `min_open_interest` | 250 | Each leg needs at least this open interest |
 | `min_volume` | 50 | Each leg needs at least this daily volume |
 | `max_spread_pct_of_mid` | 0.15 | Each leg's (ask − bid) / mid must not exceed 15% |
-| `max_natural_net_debit` | 0.50 | Buying the call at the ask and selling the put at the bid must cost at most $0.50 per share |
-| `max_mid_abs_diff` | 0.25 | Call mid and put mid must differ by at most $0.25 ("net even" at mid prices) |
-| `risk_free_rate` | 0.04 | Used with spot and dividend yield for Black-Scholes IV and Greeks, computed from mid prices |
+| `max_natural_net_debit` | 0.50 | Call ask − put bid, per share, must be at most this |
+| `max_mid_abs_diff` | 0.25 | \|call mid − put mid\| must be at most this |
+| `risk_free_rate` | 0.04 | Used for Black-Scholes IV and delta |
+| `min_abs_delta` / `max_abs_delta` | 0.10 / 0.45 | Each leg's \|delta\| must be in this range (my addition; adjust to taste) |
+| `min_skew_history` | 20 | History rows needed before a skew percentile is reported |
 
-**Highlighting rule (in `monitor_risk_reversals.py`, verified):** each printed result gets a `strike_diff` column, `|call strike − put strike|`. When it is below `--max-strike-diff` (default $50), the row is shown in bold white on green and ends with `<<< NARROW`. This needs the screener output to have columns whose names contain "strike" plus "call" and "strike" plus "put"; otherwise a warning is printed and nothing is highlighted.
+**Greeks and skew:** IV is solved from each leg's mid price with Black-Scholes (spot, strike, time, risk-free rate, dividend yield) unless IV is supplied (`--use-schwab-iv`). Delta comes from that IV. Skew = put IV − call IV. `skew_percentile` is the share of historical skew values for that ticker at or below the current skew; it is `NaN` until there are `min_skew_history` rows. The monitor currently passes an empty history, so it is always `NaN`.
 
-**Not yet documented (needs the module):**
+**Output columns:** `ticker, expiry, dte, spot, call_strike, put_strike, call_bid, call_ask, put_bid, put_ask, call_mid, put_mid, natural_net_debit, mid_net_debit, call_delta, put_delta, call_iv, put_iv, skew, skew_percentile, call_oi, put_oi, call_volume, put_volume`.
 
-- How call and put strikes are chosen (delta targets, moneyness, equal distance from spot).
-- How matching pairs are ranked and which columns are output.
-- How `SkewHistoryRow` data is used. The monitor passes an empty history, so any skew-percentile logic is inactive.
+**Highlighting rule (in `monitor_risk_reversals.py`, verified):** each printed result gets a `strike_diff` column, `|call strike − put strike|`. When it is below `--max-strike-diff` (default $50), the row is shown in bold white on green and ends with `<<< NARROW`. It uses the `call_strike` and `put_strike` output columns.
 
 **Tuning:** if nothing matches, widen `max_natural_net_debit` or `max_mid_abs_diff`.
 
@@ -65,7 +73,7 @@ How it works, per scan:
 
 - Python 3.11+
 - A Schwab developer app with the Trader API and Market Data API products, and a registered HTTPS callback URL
-- `pandas` and whatever else `risk_reversal_screener.py` needs
+- `pandas` (the only third-party dependency)
 
 ### 1. Install the Schwab CLI (one time)
 
@@ -116,10 +124,8 @@ The access token refreshes automatically. The refresh token expires after about 
 ```bash
 cd ../RiskReversalMonitor
 python3 -m venv .venv && . .venv/bin/activate
-pip install pandas        # plus any other dependencies of risk_reversal_screener.py
+pip install pandas
 ```
-
-Confirm `risk_reversal_screener.py` is in this folder.
 
 ### 5. Smoke test with a single scan
 
@@ -164,10 +170,9 @@ python monitor_risk_reversals.py -t SPY,QQQ,AMD -i 120 --log hits.jsonl
 |---|---|
 | `Could not find the schwab CLI` | Do step 1, or pass `--schwab-bin` / set `SCHWAB_BIN` |
 | `Schwab auth problem` and exit | Log in again (step 3) |
-| `ModuleNotFoundError: risk_reversal_screener` | Put `risk_reversal_screener.py` in this folder |
+| `ModuleNotFoundError: pandas` | Activate the project venv and `pip install pandas` |
 | `RATE_LIMITED` warnings | Increase `--interval` or reduce tickers |
 | No scans, "market closed" | Expected outside market hours; use `--ignore-market-hours` to test |
 | Always zero matches | Loosen the thresholds above; verify with `--once --ignore-market-hours` |
-| Warning about missing strike columns | The screener's column names differ from what the highlighter expects; update `find_strike_columns` |
 
 > Disclaimer: unofficial tooling, not financial advice. Verify any trade idea independently.
