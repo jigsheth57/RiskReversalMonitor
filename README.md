@@ -5,7 +5,6 @@ Continuously scans for bullish risk-reversal option opportunities using real-tim
 | File | Purpose |
 |---|---|
 | `monitor_risk_reversals.py` | Continuous monitor (Schwab data). Run this. |
-| `run_live_screener.py` | Original one-shot screener using Yahoo Finance. |
 | `risk_reversal_screener.py` | Screening logic (`OptionContract`, `ScreenerConfig`, `SkewHistoryRow`, `screen_bullish_risk_reversals`). **Must be in this folder; not currently present.** |
 
 > Read-only: the monitor only fetches quotes and option chains. It never places orders.

@@ -3,7 +3,7 @@
 Continuously monitor for bullish risk-reversal opportunities using real-time
 Schwab market data via the `schwab` CLI (../SchwabMCP/schwab-cli).
 
-Replaces the yfinance loader in run_live_screener.py. The screening logic is
+Replaces the earlier yfinance-based run_live_screener.py. The screening logic is
 unchanged: it still comes from risk_reversal_screener (OptionContract,
 ScreenerConfig, SkewHistoryRow, screen_bullish_risk_reversals).
 
