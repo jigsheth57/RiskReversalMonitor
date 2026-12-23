@@ -37,6 +37,7 @@ class OptionContract:
     dividend_yield: float = 0.0  # annualized, fraction
     delta: Optional[float] = None
     quoted_iv: Optional[float] = None  # market-quoted IV from the data vendor (fraction), if available
+    iv_source: str = ""  # set by hydrate_contract: "quoted" (supplied iv used) or "calculated" (solved from mid)
 
     @property
     def mid(self) -> float:
@@ -129,18 +130,21 @@ def implied_vol(
 
 
 def hydrate_contract(c: OptionContract, as_of: date, cfg: ScreenerConfig) -> Optional[OptionContract]:
-    """Return the contract with iv and delta filled in (IV from mid price unless supplied).
-    Returns None if IV cannot be determined."""
+    """Return the contract with iv and delta filled in. A supplied iv (the vendor's quoted IV) is
+    used when present and positive; otherwise IV is solved from the mid price with Black-Scholes.
+    iv_source records which. Returns None if IV cannot be determined."""
     t = (c.expiry - as_of).days / 365.0
     if t <= 0:
         return None
-    iv = c.iv if c.iv and c.iv > 0 else implied_vol(
-        c.option_type, c.mid, c.spot, c.strike, t, cfg.risk_free_rate, c.dividend_yield
-    )
+    if c.iv and c.iv > 0:
+        iv, source = c.iv, "quoted"
+    else:
+        iv = implied_vol(c.option_type, c.mid, c.spot, c.strike, t, cfg.risk_free_rate, c.dividend_yield)
+        source = "calculated"
     if iv is None:
         return None
     delta = bs_delta(c.option_type, c.spot, c.strike, t, cfg.risk_free_rate, c.dividend_yield, iv)
-    return replace(c, iv=iv, delta=delta)
+    return replace(c, iv=iv, delta=delta, iv_source=source)
 
 
 # --------------------------------------------------------------------------- #
@@ -204,7 +208,7 @@ COLUMNS = [
     "call_bid", "call_ask", "put_bid", "put_ask",
     "call_mid", "put_mid",
     "natural_net_debit", "mid_net_debit",
-    "call_delta", "put_delta", "call_iv", "put_iv",
+    "call_delta", "put_delta", "call_iv", "put_iv", "call_iv_source", "put_iv_source",
     "atm_iv", "atm_iv_source", "call_flat_price", "put_flat_price", "call_skew_premium", "put_skew_premium", "net_skew_edge",
     "skew", "skew_percentile",
     "call_oi", "put_oi", "call_volume", "put_volume",
@@ -224,7 +228,7 @@ def screen_bullish_risk_reversals(
          max_strike_distance_pct of spot.
       3. Each leg: open interest >= min_open_interest, volume >= min_volume,
          (ask-bid)/mid <= max_spread_pct_of_mid, |delta| in [min_abs_delta, max_abs_delta]
-         (delta from Black-Scholes using IV solved from the mid price).
+         (delta from Black-Scholes using the vendor-quoted IV when available, else IV solved from the mid price).
       4. Natural net debit (buy call at ask, sell put at bid) <= max_natural_net_debit.
       5. |call mid - put mid| <= max_mid_abs_diff  ("net even" at mid prices).
       6. Skew overcharge: the expiry's flat ATM IV (strike nearest spot, call/put IV averaged;
@@ -290,6 +294,7 @@ def screen_bullish_risk_reversals(
                     "mid_net_debit": round(mid_net, 4),
                     "call_delta": round(call.delta, 3), "put_delta": round(put.delta, 3),
                     "call_iv": round(call.iv, 4), "put_iv": round(put.iv, 4),
+                    "call_iv_source": call.iv_source, "put_iv_source": put.iv_source,
                     "atm_iv": round(atm_iv, 4),
                     "atm_iv_source": atm_src,
                     "call_flat_price": round(call_flat, 4), "put_flat_price": round(put_flat, 4),

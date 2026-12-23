@@ -12,7 +12,11 @@ python monitor_risk_reversals.py [options]
 
 | Flag | Default | What it does |
 |---|---|---|
-| `-t`, `--tickers LIST` | `AAPL,NVDA,TSLA,MSFT` | Comma-separated symbols to scan |
+| `-t`, `--tickers LIST` | `AAPL,NVDA,TSLA,MSFT` | Comma-separated symbols to scan (the default applies only if no file is given either) |
+| `--etf-watchlist [ETFS]` | off | Also monitor the top holdings of these ETFs (just the flag = `QQQ,SPY`), refreshed once a day from Yahoo Finance |
+| `--etf-top N` | `10` | Holdings taken from each ETF |
+| `--etf-watchlist-file FILE` | `etf_watchlist.txt` | Where the ETF list is cached |
+| `--tickers-file FILE` | none | Text file of symbols to scan; re-read every scan; combined with `-t` if both are given |
 | `-i`, `--interval SECONDS` | `300` | Pause between scans |
 | `--once` | off | Scan one time and exit (also skips the market-hours check) |
 | `--ignore-market-hours` | off | Keep scanning when the options market is closed |
@@ -21,7 +25,7 @@ python monitor_risk_reversals.py [options]
 | `--max-strike-diff DOLLARS` | `50` | Highlight rows where \|call strike − put strike\| is below this |
 | `--max-distance-pct PERCENT` | `15` | Each leg's strike must be within this percent of spot |
 | `--atm-iv-source {auto,quoted,calculated}` | `auto` | Where the flat ATM IV for the skew rule comes from |
-| `--use-schwab-iv` | off | Use Schwab's IV for each leg instead of solving from mid price |
+| `--solve-iv` | off | Solve each leg's IV from its mid price instead of using Schwab's quoted IV (the default; solving is the automatic fallback) |
 | `--no-color` | off | Turn off ANSI colors (the `<<< NARROW` marker stays) |
 | `--schwab-bin PATH` | auto | Path to the `schwab` executable |
 | `-h`, `--help` | | Show help |
@@ -30,7 +34,26 @@ python monitor_risk_reversals.py [options]
 
 ### Choosing what to scan
 
-**`-t`, `--tickers`**: symbols separated by commas, no spaces: `-t SPY,QQQ,AMD`. Each ticker costs one option-chain call per scan, and a large list scans slowly. The symbol must be optionable; an unknown one logs a warning and is skipped.
+**`-t`, `--tickers`**: symbols separated by commas, no spaces: `-t SPY,QQQ,AMD`. Each ticker costs one option-chain call per scan, and a large list scans slowly (see `--tickers-file` for long lists). The symbol must be optionable; an unknown one logs a warning and is skipped.
+
+**`--tickers-file`**: a plain text file listing symbols, for longer or changing watchlists:
+
+```
+# watchlist.txt
+AAPL
+NVDA, MSFT      # comma- or space-separated also works
+spy
+```
+
+Blank lines are ignored, `#` starts a comment, case does not matter, and duplicates are dropped. If you also pass `-t`, the two lists are combined (`-t` symbols first). The file is re-read at the start of every scan, so you can add or remove symbols while the monitor runs; it prints `ticker list changed` when that happens. If the file can't be read mid-run, the previous list is kept with a warning. A missing or empty file at startup is an error (exit code 1).
+
+**`--etf-watchlist`**: builds the watchlist from the top holdings of ETFs, using Yahoo Finance. With no value it uses `QQQ,SPY`; you can pass others, for example `--etf-watchlist SPY,QQQ,IWM`.
+- The top N holdings (`--etf-top`, default 10) of each ETF are merged and de-duplicated. For QQQ and SPY that is at most 20 symbols, and usually fewer because the two overlap heavily (13 on 23-Dec-2026). Alphabet's two share classes (GOOGL and GOOG) count as separate symbols.
+- The list is cached in `etf_watchlist.txt`, which records the day it was generated (and each symbol's ETF weights as comments). The monitor re-downloads it only when that day is not today, checked at startup and at the start of every scan, so a monitor left running overnight picks up the new day's list. The file is safe to open and read; don't edit it, since it is overwritten on refresh.
+- If a refresh fails (Yahoo unavailable, bad ETF symbol), the monitor keeps the cached list and warns. With no cached file at startup, it exits with an error.
+- It can be combined with `-t` and `--tickers-file`; those symbols are added after the ETF symbols, and duplicates are dropped.
+- Requires `pip install yfinance`. Yahoo's holdings data is third-party and can lag or differ slightly from the fund issuers' own files.
+- To build or inspect the list without running the monitor: `python etf_watchlist.py` (add `--force` to refresh now, `--top`, `--etfs`, `--out`).
 
 **`-i`, `--interval`**: seconds between scans. The time a scan itself takes (a few seconds per ticker) is added on top. When the market is closed, the monitor sleeps at least 300 seconds between checks regardless of this value.
 
@@ -60,7 +83,7 @@ python monitor_risk_reversals.py [options]
 
 The `atm_iv_source` column in the output shows which was used. If Schwab's quoted values look wrong, use `calculated`.
 
-**`--use-schwab-iv`**: by default each leg's IV (used for delta and skew) is solved from its own mid price, which keeps every contract on the same method. This flag uses Schwab's per-contract IV instead. It does not affect the ATM IV; that is `--atm-iv-source`.
+**`--solve-iv`**: by default each leg's IV (used for its delta and for skew) is Schwab's quoted IV for that contract. When Schwab has none for a leg (missing, zero or negative), the monitor solves it from that leg's mid price with Black-Scholes instead. The new `call_iv_source` and `put_iv_source` columns show which was used (`quoted` or `calculated`). Add `--solve-iv` to ignore Schwab's IV and solve every leg from its mid price, which puts every contract on one method. The two can differ noticeably: on a live AAPL pair, Schwab's call IV was 25.9% against 24.0% from the mid, and the put 27.5% against 29.6%. The skew premium itself (market mid minus the flat-ATM-IV price) does not depend on leg IV; leg IV affects delta, the delta filter and the `skew` column. The flat ATM IV is chosen separately by `--atm-iv-source`.
 
 ### Output and logging
 
@@ -85,6 +108,11 @@ An opportunity counts as new the first time its ticker, expiry and strikes appea
 | Test that everything works | `python monitor_risk_reversals.py --once` |
 | Watch the default list during market hours | `python monitor_risk_reversals.py` |
 | Check after hours with the last quotes | `python monitor_risk_reversals.py --once --ignore-market-hours` |
+| Top 10 of QQQ and SPY (up to 20 symbols), refreshed daily | `python monitor_risk_reversals.py --etf-watchlist` |
+| Top 5 of QQQ, SPY and IWM | `python monitor_risk_reversals.py --etf-watchlist QQQ,SPY,IWM --etf-top 5` |
+| ETF top holdings plus your own symbols | `python monitor_risk_reversals.py --etf-watchlist -t PLTR,COIN` |
+| Scan a watchlist file (editable while running) | `python monitor_risk_reversals.py --tickers-file watchlist.txt` |
+| Watchlist file plus extra symbols | `python monitor_risk_reversals.py --tickers-file watchlist.txt -t SPY,QQQ` |
 | Index ETFs, scan every 2 minutes | `python monitor_risk_reversals.py -t SPY,QQQ,IWM -i 120` |
 | Only near-the-money structures | `python monitor_risk_reversals.py --max-distance-pct 8` |
 | Allow wide structures, highlight tight ones | `python monitor_risk_reversals.py --max-distance-pct 25 --max-strike-diff 30` |
@@ -123,7 +151,8 @@ Edit, save, and restart the monitor for changes to apply. If you get no matches,
 | `natural_net_debit` | Call ask − put bid. Negative means a credit even at the worst fills |
 | `mid_net_debit` | Call mid − put mid. Near zero means "net even" |
 | `call_delta`, `put_delta` | Black-Scholes deltas at each leg's own IV |
-| `call_iv`, `put_iv` | IV solved from each leg's mid |
+| `call_iv`, `put_iv` | Each leg's IV: Schwab's quoted IV, or solved from the mid if Schwab has none |
+| `call_iv_source`, `put_iv_source` | `quoted` (Schwab) or `calculated` (solved from mid) |
 | `atm_iv`, `atm_iv_source` | The day's flat ATM IV for that expiry and where it came from |
 | `call_flat_price`, `put_flat_price` | Leg price if volatility were flat at `atm_iv` (no skew) |
 | `call_skew_premium`, `put_skew_premium` | Market mid − flat price: the dollars paid for skew |
@@ -145,6 +174,8 @@ Prices are per share; one contract is 100 shares.
 | Request timeout | Warns and tries again next cycle |
 | Market-hours lookup fails | Warns and assumes the market is open |
 | `--schwab-bin` path missing | Exits with code 1 |
+| `--tickers-file` missing or empty at startup | Exits with code 1 |
+| `--etf-watchlist` refresh fails | Keeps the cached list and warns; exits with code 1 only if there is no cached file |
 
 ## Troubleshooting
 
@@ -152,7 +183,7 @@ Prices are per share; one contract is 100 shares.
 |---|---|
 | `Could not find the schwab CLI` | Install it (README step 1) or pass `--schwab-bin` / set `SCHWAB_BIN` |
 | Exits with a Schwab auth message | `schwab auth login` again; the refresh token lasts about 7 days |
-| `ModuleNotFoundError: pandas` | Activate the project venv and run `pip install pandas` |
+| `ModuleNotFoundError: pandas` or `yfinance` | Activate the project venv and run `pip install pandas yfinance` (yfinance only for `--etf-watchlist`) |
 | `market closed; sleeping` | Expected outside 9:30 to 16:00 ET; use `--ignore-market-hours` or `--once` |
 | `0 contracts scanned` | Check the symbol is optionable and that `schwab option-chain get --symbol X` works by hand |
 | Contracts scanned but no matches | Loosen the thresholds above, raise `--max-distance-pct`, and try `--atm-iv-source calculated` |

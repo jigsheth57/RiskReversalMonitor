@@ -15,6 +15,8 @@ Prereqs:
 Usage:
   python monitor_risk_reversals.py                       # defaults
   python monitor_risk_reversals.py -t AAPL,NVDA -i 120   # custom tickers / 2 min
+  python monitor_risk_reversals.py --tickers-file watchlist.txt
+  python monitor_risk_reversals.py --etf-watchlist       # top 10 of QQQ + SPY, refreshed daily
   python monitor_risk_reversals.py --once                # single pass
 """
 from __future__ import annotations
@@ -32,6 +34,7 @@ from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Iterable, Optional
 
+import etf_watchlist
 from risk_reversal_screener import (
     OptionContract,
     ScreenerConfig,
@@ -98,27 +101,13 @@ def _f(val, default: float = 0.0) -> float:
     return default if math.isnan(x) else x
 
 
-def fetch_dividend_yields(schwab_bin: str, tickers: list[str]) -> dict[str, float]:
-    """Best-effort dividend yields (fraction). Falls back to 0.0 on any problem."""
-    out = {t: 0.0 for t in tickers}
-    try:
-        res = run_schwab(schwab_bin, "quote", "list", "--symbols", ",".join(tickers), "--fields", "fundamental")
-        for sym, body in res.items():
-            dy = (body.get("fundamental") or {}).get("divYield")
-            if dy is not None and sym.upper() in out:
-                out[sym.upper()] = _f(dy) / 100.0  # Schwab reports percent
-    except Exception as exc:  # noqa: BLE001 - non-critical
-        print(f"[WARN] dividend yield lookup failed, using 0: {exc}", file=sys.stderr)
-    return out
-
-
 def fetch_schwab_contracts(
     schwab_bin: str,
     tickers: Iterable[str],
     as_of: date,
     cfg: ScreenerConfig,
     div_yields: dict[str, float],
-    include_schwab_iv: bool = False,
+    use_quoted_iv: bool = True,
 ) -> list[OptionContract]:
     """
     One option-chain call per ticker, restricted to the configured DTE window.
@@ -177,7 +166,7 @@ def fetch_schwab_contracts(
                         # passed as quoted_iv so the screener can use it as the day's ATM IV.
                         v = _f(q.get("volatility"), 0.0)
                         quoted_iv = v / 100.0 if v > 0 else None
-                        iv = quoted_iv if include_schwab_iv else None
+                        iv = quoted_iv if use_quoted_iv else None  # None -> screener solves IV from mid
                         contracts.append(
                             OptionContract(
                                 ticker=symbol.upper(),
@@ -252,6 +241,53 @@ def format_results(df, max_strike_diff: float, color: bool) -> str:
     return "\n".join(out)
 
 
+DEFAULT_TICKERS = "AAPL,NVDA,TSLA,MSFT"
+
+
+def load_tickers(tickers_arg: Optional[str], tickers_file: Optional[str], use_default: bool = True) -> list[str]:
+    """
+    Build the ticker list from -t and/or --tickers-file (combined, de-duplicated, order kept).
+    The file may have one symbol per line and/or comma/space separated symbols; `#` starts a comment.
+    With neither given, DEFAULT_TICKERS is used.
+    """
+    raw: list[str] = []
+    if tickers_arg:
+        raw += tickers_arg.replace(",", " ").split()
+    if tickers_file:
+        for line in Path(tickers_file).read_text().splitlines():
+            raw += line.split("#", 1)[0].replace(",", " ").split()
+    if not raw and not tickers_file and use_default:
+        raw = DEFAULT_TICKERS.split(",")
+    out: list[str] = []
+    for sym in (r.upper() for r in raw):
+        if sym not in out:
+            out.append(sym)
+    return out
+
+
+def resolve_tickers(args, previous: Optional[list[str]] = None) -> list[str]:
+    """
+    Full ticker list = ETF top-holdings watchlist (if --etf-watchlist; refreshed at most once per
+    day) followed by -t / --tickers-file symbols, de-duplicated. With nothing selected, the
+    default list is used. On a failed ETF refresh the previous cached file is kept.
+    """
+    out: list[str] = []
+    if args.etf_watchlist:
+        etfs = [e.strip().upper() for e in args.etf_watchlist.split(",") if e.strip()]
+        path = Path(args.etf_watchlist_file)
+        try:
+            if etf_watchlist.refresh_if_stale(path, etfs, args.etf_top):
+                print(f"[{datetime.now():%H:%M:%S}] ETF watchlist refreshed from Yahoo Finance ({path})")
+        except Exception as exc:  # noqa: BLE001
+            if not path.exists():
+                raise
+            print(f"[WARN] ETF watchlist refresh failed, using cached {path}: {exc}", file=sys.stderr)
+        out += load_tickers(None, str(path), use_default=False)
+    if args.tickers or args.tickers_file or not args.etf_watchlist:
+        out += load_tickers(args.tickers, args.tickers_file)
+    return list(dict.fromkeys(out))
+
+
 def row_key(row) -> tuple:
     """Identity of an opportunity, used to alert only on new ones."""
     d = row._asdict() if hasattr(row, "_asdict") else dict(row)
@@ -260,7 +296,16 @@ def row_key(row) -> tuple:
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("-t", "--tickers", default="AAPL,NVDA,TSLA,MSFT")
+    ap.add_argument("-t", "--tickers", default=None,
+                    help=f"comma-separated symbols (default {DEFAULT_TICKERS} if no file is given)")
+    ap.add_argument("--tickers-file", default=None,
+                    help="text file of symbols (one per line or comma-separated, # comments); "
+                         "re-read every scan; combined with -t if both are given")
+    ap.add_argument("--etf-watchlist", nargs="?", const="QQQ,SPY", default=None, metavar="ETFS",
+                    help="also monitor the top holdings of these ETFs (default QQQ,SPY), de-duplicated and "
+                         "refreshed once a day from Yahoo Finance (needs `pip install yfinance`)")
+    ap.add_argument("--etf-top", type=int, default=10, help="holdings taken from each ETF (default 10)")
+    ap.add_argument("--etf-watchlist-file", default="etf_watchlist.txt", help="cache file for the ETF watchlist")
     ap.add_argument("-i", "--interval", type=int, default=300, help="seconds between scans (default 300)")
     ap.add_argument("--once", action="store_true", help="scan once and exit")
     ap.add_argument("--ignore-market-hours", action="store_true", help="scan even when the market is closed")
@@ -273,12 +318,19 @@ def main() -> int:
     ap.add_argument("--schwab-bin", default=None)
     ap.add_argument("--atm-iv-source", choices=["auto", "quoted", "calculated"], default="auto",
                     help="flat ATM IV for the skew rule: Schwab-quoted, calculated from mids, or auto (quoted else calculated)")
-    ap.add_argument("--use-schwab-iv", action="store_true", help="pass Schwab's IV instead of recomputing")
+    ap.add_argument("--solve-iv", action="store_true",
+                    help="solve each leg's IV from its mid price instead of using Schwab's quoted IV "
+                         "(Schwab's IV is the default; mid-price solving is the fallback when it is missing)")
     ap.add_argument("--log", default=None, help="append new opportunities to this JSONL file")
     args = ap.parse_args()
 
     schwab_bin = resolve_schwab_bin(args.schwab_bin)
-    tickers = [t.strip().upper() for t in args.tickers.split(",") if t.strip()]
+    try:
+        tickers = resolve_tickers(args)
+    except Exception as exc:  # noqa: BLE001
+        sys.exit(f"Cannot build ticker list: {exc}")
+    if not tickers:
+        sys.exit("No tickers to monitor.")
 
     cfg = ScreenerConfig(
         min_dte=90,
@@ -305,11 +357,11 @@ def main() -> int:
     signal.signal(signal.SIGTERM, _stop)
 
     seen: set[tuple] = set()
-    div_yields: dict[str, float] = {}
-    div_day: Optional[date] = None
+    div_yields: dict[str, float] = {}  # filled per ticker from each chain's dividendYield
     backoff = 0
 
-    print(f"Monitoring {tickers} every {args.interval}s via {schwab_bin}. Ctrl-C to stop.")
+    shown = tickers if len(tickers) <= 12 else tickers[:12] + [f"... (+{len(tickers) - 12} more)"]
+    print(f"Monitoring {shown} every {args.interval}s via {schwab_bin}. Ctrl-C to stop.")
     while not stop:
         now = datetime.now()
         as_of = date.today()
@@ -319,10 +371,16 @@ def main() -> int:
                 print(f"[{now:%H:%M:%S}] market closed; sleeping")
                 wait = max(args.interval, 300)
             else:
-                if div_day != as_of:  # refresh once per day
-                    div_yields, div_day = fetch_dividend_yields(schwab_bin, tickers), as_of
+                if args.tickers_file or args.etf_watchlist:  # pick up file edits / daily ETF refresh
+                    try:
+                        new_list = resolve_tickers(args)
+                        if new_list and new_list != tickers:
+                            print(f"[{now:%H:%M:%S}] ticker list changed: {len(new_list)} symbols")
+                            tickers = new_list
+                    except Exception as exc:  # noqa: BLE001
+                        print(f"[WARN] cannot rebuild ticker list, keeping previous: {exc}", file=sys.stderr)
                 contracts = fetch_schwab_contracts(
-                    schwab_bin, tickers, as_of, cfg, div_yields, include_schwab_iv=args.use_schwab_iv
+                    schwab_bin, tickers, as_of, cfg, div_yields, use_quoted_iv=not args.solve_iv
                 )
                 if stop:  # interrupted mid-scan: discard the partial result
                     break

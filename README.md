@@ -19,6 +19,7 @@ How it works, per scan:
 | File | Purpose |
 |---|---|
 | `monitor_risk_reversals.py` | Continuous monitor (Schwab data). Run this. |
+| `etf_watchlist.py` | Builds a daily watchlist from the top holdings of ETFs (QQQ and SPY by default) via Yahoo Finance. Used by `--etf-watchlist`. |
 | `USER_GUIDE.md` | All command-line options, run recipes, output columns, troubleshooting. |
 | `risk_reversal_screener.py` | Screening logic (`OptionContract`, `ScreenerConfig`, `SkewHistoryRow`, `screen_bullish_risk_reversals`). Included in this repo. |
 
@@ -69,9 +70,9 @@ How it works, per scan:
 | `atm_iv_source` | `auto` | `auto`, `quoted` or `calculated`; see the baseline above |
 | `min_skew_history` | 20 | History rows needed before a skew percentile is reported |
 
-**Greeks and skew:** IV is solved from each leg's mid price with Black-Scholes (spot, strike, time, risk-free rate, dividend yield) unless IV is supplied (`--use-schwab-iv`). Delta comes from that IV. Skew = put IV − call IV. `skew_percentile` is the share of historical skew values for that ticker at or below the current skew; it is `NaN` until there are `min_skew_history` rows. The monitor currently passes an empty history, so it is always `NaN`.
+**Greeks and skew:** each leg uses Schwab's quoted IV by default. If Schwab has none for a leg, IV is solved from the leg's mid price with Black-Scholes (spot, strike, time, risk-free rate, dividend yield). `call_iv_source` and `put_iv_source` show which was used, and `--solve-iv` forces the mid-price solve for every leg. Delta comes from that IV. Skew = put IV − call IV. `skew_percentile` is the share of historical skew values for that ticker at or below the current skew; it is `NaN` until there are `min_skew_history` rows. The monitor currently passes an empty history, so it is always `NaN`.
 
-**Output columns:** `ticker, expiry, dte, spot, call_strike, put_strike, call_bid, call_ask, put_bid, put_ask, call_mid, put_mid, natural_net_debit, mid_net_debit, call_delta, put_delta, call_iv, put_iv, atm_iv, atm_iv_source, call_flat_price, put_flat_price, call_skew_premium, put_skew_premium, net_skew_edge, skew, skew_percentile, call_oi, put_oi, call_volume, put_volume`.
+**Output columns:** `ticker, expiry, dte, spot, call_strike, put_strike, call_bid, call_ask, put_bid, put_ask, call_mid, put_mid, natural_net_debit, mid_net_debit, call_delta, put_delta, call_iv, put_iv, call_iv_source, put_iv_source, atm_iv, atm_iv_source, call_flat_price, put_flat_price, call_skew_premium, put_skew_premium, net_skew_edge, skew, skew_percentile, call_oi, put_oi, call_volume, put_volume`.
 
 **Highlighting rule (in `monitor_risk_reversals.py`, verified):** each printed result gets a `strike_diff` column, `|call strike − put strike|`. When it is below `--max-strike-diff` (default $50), the row is shown in bold white on green and ends with `<<< NARROW`. It uses the `call_strike` and `put_strike` output columns.
 
@@ -80,8 +81,9 @@ How it works, per scan:
 **Behavior notes:**
 
 - Only opportunities not already shown in the current run are printed (and logged), and the terminal beeps when there are new ones. Restarting resets this memory.
+- `--etf-watchlist` monitors the de-duplicated top 10 holdings of QQQ and SPY (at most 20 symbols), refreshed once a day.
 - Each scan makes one option-chain call per ticker. Keep the interval and ticker list modest to avoid Schwab rate limits; the monitor backs off automatically on errors.
-- Dividend yields are fetched once per day; if the lookup fails, 0 is used.
+- Dividend yield is taken from each ticker's option chain on every scan; if it is missing, 0 is used.
 
 ## Installation and running guide
 
@@ -89,7 +91,7 @@ How it works, per scan:
 
 - Python 3.11+
 - A Schwab developer app with the Trader API and Market Data API products, and a registered HTTPS callback URL
-- `pandas` (the only third-party dependency)
+- `pandas`, plus `yfinance` only if you use `--etf-watchlist`
 
 ### 1. Install the Schwab CLI (one time)
 
@@ -140,7 +142,7 @@ The access token refreshes automatically. The refresh token expires after about 
 ```bash
 cd ../RiskReversalMonitor
 python3 -m venv .venv && . .venv/bin/activate
-pip install pandas
+pip install pandas yfinance     # yfinance is needed only for --etf-watchlist
 ```
 
 ### 5. Smoke test with a single scan
@@ -161,7 +163,7 @@ Stop with Ctrl-C. See the [User Guide](USER_GUIDE.md) for options.
 
 ### More options
 
-Every flag (tickers, interval, distance and strike-difference limits, ATM IV source, logging and more), run recipes, the output columns and troubleshooting are in the **[User Guide](USER_GUIDE.md)**. For example:
+Every flag (tickers, `--tickers-file`, `--etf-watchlist`, interval, distance and strike-difference limits, ATM IV source, logging and more), run recipes, the output columns and troubleshooting are in the **[User Guide](USER_GUIDE.md)**. For example:
 
 ```bash
 python monitor_risk_reversals.py -t SPY,QQQ,AMD -i 120 --max-distance-pct 10 --log hits.jsonl
