@@ -43,7 +43,10 @@ How it works, per scan:
 **Skew overcharge rule:**
 
 - *Premise:* the at-the-money (ATM) implied volatility is the market's cleanest estimate of how much the stock will actually move. Investors constantly buy out-of-the-money puts for crash protection, so those puts trade at IVs well above ATM IV and cost more than they "should".
-- *Baseline:* for each ticker and expiry, flat ATM IV is the IV at the strike nearest spot (call and put IV averaged), taken from all quoted contracts for that expiry, not only those that pass the liquidity filters.
+- *Baseline:* the flat ATM IV is **never a fixed number** (it might be 10% one day and 20% another). It is re-derived from live data on every scan, separately for each ticker and expiry, at the strike nearest spot (call and put averaged), using all quoted contracts for that expiry, not only those that pass the liquidity filters. Source (`--atm-iv-source`, reported per row as `atm_iv_source`):
+  - `auto` (default): Schwab's market-quoted IV for the ATM contracts (the chain's per-contract `volatility`) when available, otherwise calculated.
+  - `quoted`: Schwab-quoted only; expiries without a quoted ATM IV are skipped.
+  - `calculated`: Black-Scholes IV solved from the ATM mid prices.
 - *Overcharge:* each leg is priced with Black-Scholes at that single flat ATM IV (`call_flat_price`, `put_flat_price`: what it would cost without skew). `skew premium = market mid − flat-vol price` is the extra dollars per share paid purely because of skew (`call_skew_premium`, `put_skew_premium`).
 - *Rule:* you sell the put, so you want it to be the overpriced leg. A pair passes only if `put_skew_premium > min_put_skew_premium` and `net_skew_edge = put_skew_premium − call_skew_premium > min_net_skew_edge` (both default 0). Pairs are ranked by `net_skew_edge`, largest first.
 
@@ -61,11 +64,12 @@ How it works, per scan:
 | `min_abs_delta` / `max_abs_delta` | 0.10 / 0.45 | Each leg's \|delta\| must be in this range (my addition; adjust to taste) |
 | `min_put_skew_premium` | 0.0 | Sold put's skew premium (market mid − price at flat ATM IV) must exceed this, per share |
 | `min_net_skew_edge` | 0.0 | Put skew premium − call skew premium must exceed this, per share |
+| `atm_iv_source` | `auto` | `auto`, `quoted` or `calculated`; see the baseline above |
 | `min_skew_history` | 20 | History rows needed before a skew percentile is reported |
 
 **Greeks and skew:** IV is solved from each leg's mid price with Black-Scholes (spot, strike, time, risk-free rate, dividend yield) unless IV is supplied (`--use-schwab-iv`). Delta comes from that IV. Skew = put IV − call IV. `skew_percentile` is the share of historical skew values for that ticker at or below the current skew; it is `NaN` until there are `min_skew_history` rows. The monitor currently passes an empty history, so it is always `NaN`.
 
-**Output columns:** `ticker, expiry, dte, spot, call_strike, put_strike, call_bid, call_ask, put_bid, put_ask, call_mid, put_mid, natural_net_debit, mid_net_debit, call_delta, put_delta, call_iv, put_iv, atm_iv, call_flat_price, put_flat_price, call_skew_premium, put_skew_premium, net_skew_edge, skew, skew_percentile, call_oi, put_oi, call_volume, put_volume`.
+**Output columns:** `ticker, expiry, dte, spot, call_strike, put_strike, call_bid, call_ask, put_bid, put_ask, call_mid, put_mid, natural_net_debit, mid_net_debit, call_delta, put_delta, call_iv, put_iv, atm_iv, atm_iv_source, call_flat_price, put_flat_price, call_skew_premium, put_skew_premium, net_skew_edge, skew, skew_percentile, call_oi, put_oi, call_volume, put_volume`.
 
 **Highlighting rule (in `monitor_risk_reversals.py`, verified):** each printed result gets a `strike_diff` column, `|call strike − put strike|`. When it is below `--max-strike-diff` (default $50), the row is shown in bold white on green and ends with `<<< NARROW`. It uses the `call_strike` and `put_strike` output columns.
 
@@ -165,6 +169,7 @@ Stop with Ctrl-C.
 | `--log FILE` | none | Append each new opportunity to a JSONL file |
 | `--max-strike-diff` | `50` | Highlight results where \|call strike − put strike\| is below this many dollars |
 | `--no-color` | off | Disable ANSI color highlighting (the `<<< NARROW` marker is still shown) |
+| `--atm-iv-source` | `auto` | Flat ATM IV for the skew rule: `auto` (Schwab-quoted, else calculated), `quoted`, or `calculated` |
 | `--use-schwab-iv` | off | Use Schwab's IV instead of recomputing from mid prices |
 | `--schwab-bin PATH` | auto | Path to the `schwab` executable |
 

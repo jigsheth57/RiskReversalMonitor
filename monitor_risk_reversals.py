@@ -165,11 +165,11 @@ def fetch_schwab_contracts(
                         bid, ask = _f(q.get("bidPrice")), _f(q.get("askPrice"))
                         if bid <= 0 or ask <= 0 or ask < bid:
                             continue
-                        iv = None
-                        if include_schwab_iv:
-                            v = _f(q.get("volatility"), 0.0)
-                            if v > 0:
-                                iv = v / 100.0  # Schwab reports percent
+                        # Schwab's market-quoted IV (percent; <=0 or NaN means unavailable). Always
+                        # passed as quoted_iv so the screener can use it as the day's ATM IV.
+                        v = _f(q.get("volatility"), 0.0)
+                        quoted_iv = v / 100.0 if v > 0 else None
+                        iv = quoted_iv if include_schwab_iv else None
                         contracts.append(
                             OptionContract(
                                 ticker=symbol.upper(),
@@ -182,6 +182,7 @@ def fetch_schwab_contracts(
                                 open_interest=int(_f(q.get("openInterest"))),
                                 volume=int(_f(q.get("totalVolume"))),
                                 iv=iv,
+                                quoted_iv=quoted_iv,
                                 dividend_yield=div_yields.get(symbol.upper(), 0.0),
                             )
                         )
@@ -260,6 +261,8 @@ def main() -> int:
                     help="highlight results where |call strike - put strike| is below this (default 50)")
     ap.add_argument("--no-color", action="store_true", help="disable ANSI highlighting (marker text still shown)")
     ap.add_argument("--schwab-bin", default=None)
+    ap.add_argument("--atm-iv-source", choices=["auto", "quoted", "calculated"], default="auto",
+                    help="flat ATM IV for the skew rule: Schwab-quoted, calculated from mids, or auto (quoted else calculated)")
     ap.add_argument("--use-schwab-iv", action="store_true", help="pass Schwab's IV instead of recomputing")
     ap.add_argument("--log", default=None, help="append new opportunities to this JSONL file")
     args = ap.parse_args()
@@ -276,6 +279,7 @@ def main() -> int:
         max_natural_net_debit=0.50,
         max_mid_abs_diff=0.25,
         risk_free_rate=0.04,
+        atm_iv_source=args.atm_iv_source,
     )
     skew_history: list[SkewHistoryRow] = []
 

@@ -36,6 +36,7 @@ class OptionContract:
     iv: Optional[float] = None  # annualized, fraction (0.30 = 30%)
     dividend_yield: float = 0.0  # annualized, fraction
     delta: Optional[float] = None
+    quoted_iv: Optional[float] = None  # market-quoted IV from the data vendor (fraction), if available
 
     @property
     def mid(self) -> float:
@@ -72,6 +73,12 @@ class ScreenerConfig:
     # where skew premium = market mid - Black-Scholes price at the expiry's flat ATM IV.
     min_put_skew_premium: float = 0.0  # sold put must be overpriced vs flat ATM IV by more than this
     min_net_skew_edge: float = 0.0  # put premium minus call premium must exceed this
+    # Where the flat ATM IV comes from. It is never a fixed number: it is re-derived from live
+    # market data for every ticker and expiry on every scan.
+    #   "auto"       : vendor-quoted ATM IV when available, else calculated from ATM mid prices
+    #   "quoted"     : vendor-quoted only (expiries without it are skipped)
+    #   "calculated" : always back out of ATM mid prices with Black-Scholes
+    atm_iv_source: str = "auto"
 
 
 # --------------------------------------------------------------------------- #
@@ -154,22 +161,33 @@ def _skew_percentile(ticker: str, skew: float, history: Iterable[SkewHistoryRow]
     return sum(v <= skew for v in vals) / len(vals)
 
 
-def atm_iv_for_expiry(group: list[OptionContract], as_of: date, cfg: ScreenerConfig) -> Optional[float]:
+def atm_iv_for_expiry(
+    group: list[OptionContract], as_of: date, cfg: ScreenerConfig
+) -> tuple[Optional[float], str]:
     """
-    Flat at-the-money IV for one expiry: the strike nearest spot, averaging the call
-    and put IV there (whichever exist). This is the baseline "no-skew" volatility.
+    Flat at-the-money IV for one expiry, as (iv, source). Uses the strike nearest spot and
+    averages the call and put there. Source is "quoted" (vendor's market-quoted IV) or
+    "calculated" (Black-Scholes solved from the ATM mid prices); see cfg.atm_iv_source.
     """
     if not group:
-        return None
+        return None, "none"
     spot = group[0].spot
     nearest = min(group, key=lambda c: abs(c.strike - spot)).strike
+    atm = [c for c in group if c.strike == nearest]
+
+    if cfg.atm_iv_source in ("auto", "quoted"):
+        q = [c.quoted_iv for c in atm if c.quoted_iv and c.quoted_iv > 0]
+        if q:
+            return sum(q) / len(q), "quoted"
+        if cfg.atm_iv_source == "quoted":
+            return None, "none"
+
     ivs = []
-    for c in group:
-        if c.strike == nearest:
-            h = hydrate_contract(c, as_of, cfg)
-            if h is not None:
-                ivs.append(h.iv)
-    return sum(ivs) / len(ivs) if ivs else None
+    for c in atm:
+        h = hydrate_contract(replace(c, iv=None), as_of, cfg)  # always solve from mid
+        if h is not None:
+            ivs.append(h.iv)
+    return (sum(ivs) / len(ivs), "calculated") if ivs else (None, "none")
 
 
 def skew_premium(c: OptionContract, atm_iv: float, as_of: date, cfg: ScreenerConfig) -> tuple[float, float]:
@@ -186,7 +204,7 @@ COLUMNS = [
     "call_mid", "put_mid",
     "natural_net_debit", "mid_net_debit",
     "call_delta", "put_delta", "call_iv", "put_iv",
-    "atm_iv", "call_flat_price", "put_flat_price", "call_skew_premium", "put_skew_premium", "net_skew_edge",
+    "atm_iv", "atm_iv_source", "call_flat_price", "put_flat_price", "call_skew_premium", "put_skew_premium", "net_skew_edge",
     "skew", "skew_percentile",
     "call_oi", "put_oi", "call_volume", "put_volume",
 ]
@@ -207,7 +225,8 @@ def screen_bullish_risk_reversals(
          (delta from Black-Scholes using IV solved from the mid price).
       4. Natural net debit (buy call at ask, sell put at bid) <= max_natural_net_debit.
       5. |call mid - put mid| <= max_mid_abs_diff  ("net even" at mid prices).
-      6. Skew overcharge: the expiry's flat ATM IV (strike nearest spot, call/put IV averaged) is
+      6. Skew overcharge: the expiry's flat ATM IV (strike nearest spot, call/put IV averaged;
+         market-quoted if available, else calculated; refreshed every scan, never hardcoded) is
          plugged into Black-Scholes for each leg; skew premium = market mid - that flat-vol price.
          Require put skew premium > min_put_skew_premium and
          net_skew_edge = put premium - call premium > min_net_skew_edge.
@@ -238,7 +257,7 @@ def screen_bullish_risk_reversals(
 
     rows = []
     for (ticker, expiry), sides in legs.items():
-        atm_iv = atm_iv_for_expiry(quoted[(ticker, expiry)], as_of, cfg)
+        atm_iv, atm_src = atm_iv_for_expiry(quoted[(ticker, expiry)], as_of, cfg)
         if atm_iv is None:
             continue
         for call in sides["CALL"]:
@@ -268,6 +287,7 @@ def screen_bullish_risk_reversals(
                     "call_delta": round(call.delta, 3), "put_delta": round(put.delta, 3),
                     "call_iv": round(call.iv, 4), "put_iv": round(put.iv, 4),
                     "atm_iv": round(atm_iv, 4),
+                    "atm_iv_source": atm_src,
                     "call_flat_price": round(call_flat, 4), "put_flat_price": round(put_flat, 4),
                     "call_skew_premium": round(call_prem, 4), "put_skew_premium": round(put_prem, 4),
                     "net_skew_edge": round(net_edge, 4),
