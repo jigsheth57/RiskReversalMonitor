@@ -14,12 +14,14 @@ How it works, per scan:
 4. Print only opportunities not already shown, highlighting pairs whose call and put strikes are close together.
 5. Sleep, then repeat. Scans are skipped while the options market is closed.
 
+The watchlist can be your own tickers, a file, or the top holdings of ETFs such as QQQ and SPY refreshed daily. With `--log`, every scan is recorded so `rr_top.py` can show the opportunities live, with changes since they first appeared.
+
 > Read-only: the monitor only fetches quotes and option chains. It never places orders.
 
 | File | Purpose |
 |---|---|
 | `monitor_risk_reversals.py` | Continuous monitor (Schwab data). Run this. |
-| `etf_watchlist.py` | Builds a daily watchlist from the top holdings of ETFs (QQQ and SPY by default) via Yahoo Finance. Used by `--etf-watchlist`. |
+| `etf_watchlist.py` | Builds a daily watchlist from the top holdings of ETFs (QQQ and SPY by default) via Yahoo Finance and State Street, merging share classes of the same company. Used by `--etf-watchlist`. |
 | `rr_top.py` | `top`-style live viewer for the monitor's `--log` file. See the User Guide. |
 | `USER_GUIDE.md` | All command-line options, run recipes, output columns, troubleshooting. |
 | `risk_reversal_screener.py` | Screening logic (`OptionContract`, `ScreenerConfig`, `SkewHistoryRow`, `screen_bullish_risk_reversals`). Included in this repo. |
@@ -30,18 +32,26 @@ How it works, per scan:
 
 **Input filtering (in `monitor_risk_reversals.py`):**
 
-1. Expiry must be within `min_dte`–`max_dte` days (default 90–270).
+1. The option chain is requested only for expiries within `min_dte`–`max_dte` days (default 90–270).
 2. A contract needs `bid > 0`, `ask > 0` and `ask >= bid`.
 3. Mini and non-standard options are skipped.
 
-**Pairing rules (`screen_bullish_risk_reversals`)**, applied per ticker and expiry:
+**Leg checks (`screen_bullish_risk_reversals`).** A contract can be used as a leg only if all of these hold:
 
-1. Call leg is out of the money (strike > spot); put leg is out of the money (strike < spot). Each strike must also be within `max_strike_distance_pct` of spot (default 15%).
-2. Each leg passes the liquidity and quality checks below.
-3. Natural net debit (buy call at ask, sell put at bid) is at most `max_natural_net_debit`.
-4. Call mid and put mid differ by at most `max_mid_abs_diff` ("net even" at mid prices).
-5. **Skew overcharge rule** (below) must be positive for the sold put and for the pair.
-6. Every call/put combination that passes is returned, sorted by largest `net_skew_edge`, then smallest |mid net debit|.
+| Check | Rule |
+|---|---|
+| Out of the money | Call: strike > spot. Put: strike < spot |
+| Distance from spot | \|strike − spot\| / spot is at most `max_strike_distance_pct` (default 15%) |
+| Open interest and volume | At least `min_open_interest` (250) and `min_volume` (50) |
+| Spread | (ask − bid) / mid is at most `max_spread_pct_of_mid` (15%) |
+| Delta | \|delta\| between `min_abs_delta` (0.10) and `max_abs_delta` (0.45), using the leg's IV |
+
+**Pairing rules**, applied per ticker and expiry. Every qualifying call is combined with every qualifying put, so one expiry can produce many pairs, including wide ones:
+
+1. Natural net debit (buy the call at the ask, sell the put at the bid) is at most `max_natural_net_debit` (default $0.50 per share). A negative number is a credit.
+2. Call mid and put mid differ by at most `max_mid_abs_diff` ($0.25): "net even" at mid prices.
+3. The **skew overcharge rule** (below) is positive for the sold put and for the pair.
+4. Every pair that passes is returned, sorted by largest `net_skew_edge`, then smallest \|mid net debit\|.
 
 **Skew overcharge rule:**
 
@@ -53,7 +63,20 @@ How it works, per scan:
 - *Overcharge:* each leg is priced with Black-Scholes at that single flat ATM IV (`call_flat_price`, `put_flat_price`: what it would cost without skew). `skew premium = market mid − flat-vol price` is the extra dollars per share paid purely because of skew (`call_skew_premium`, `put_skew_premium`).
 - *Rule:* you sell the put, so you want it to be the overpriced leg. A pair passes only if `put_skew_premium > min_put_skew_premium` and `net_skew_edge = put_skew_premium − call_skew_premium > min_net_skew_edge` (both default 0). Pairs are ranked by `net_skew_edge`, largest first.
 
-**Thresholds (`ScreenerConfig`, set in `main()` of `monitor_risk_reversals.py`):**
+**Worked example** (AAPL, 23-Dec-2026, expiry 17-Jun-2027 at 176 days, spot $342.74, quoted ATM IV 22.97%):
+
+| | Buy 390 call | Sell 300 put |
+|---|---|---|
+| Strike vs spot | +13.8% | −12.5% |
+| Market mid | $8.975 | $8.825 |
+| Price at flat 22.97% IV | $8.255 | $4.658 |
+| Skew premium (mid − flat price) | +$0.72 | +$4.17 |
+
+- Net at mid: $8.975 − $8.825 = +$0.15 debit, and at the worst fills (call ask $9.15 − put bid $8.65) +$0.50, so both net-even limits pass.
+- The put carries $4.17 of skew premium against $0.72 on the call, so `net_skew_edge` = $4.17 − $0.72 = **$3.45 per share**. You collect far more skew overcharge on the put you sell than you pay on the call you buy.
+- The strikes are $90 apart, so this pair is not highlighted at the default `--max-strike-diff` of 50.
+
+**Thresholds (`ScreenerConfig`).** Two have command-line flags: `max_strike_distance_pct` (`--max-distance-pct`, entered as a percent) and `atm_iv_source` (`--atm-iv-source`). The rest are set in `main()` of `monitor_risk_reversals.py` or the defaults in `risk_reversal_screener.py`; see the [User Guide](USER_GUIDE.md).
 
 | Parameter | Default | Rule |
 |---|---|---|
@@ -65,7 +88,7 @@ How it works, per scan:
 | `max_mid_abs_diff` | 0.25 | \|call mid − put mid\| must be at most this |
 | `risk_free_rate` | 0.04 | Used for Black-Scholes IV and delta |
 | `max_strike_distance_pct` | 0.15 | Each leg's strike must be within this fraction of spot (0.15 = 15%) |
-| `min_abs_delta` / `max_abs_delta` | 0.10 / 0.45 | Each leg's \|delta\| must be in this range (my addition; adjust to taste) |
+| `min_abs_delta` / `max_abs_delta` | 0.10 / 0.45 | Each leg's \|delta\| must be in this range (keeps legs away from near-worthless or deep in-the-money-like strikes; adjust to taste) |
 | `min_put_skew_premium` | 0.0 | Sold put's skew premium (market mid − price at flat ATM IV) must exceed this, per share |
 | `min_net_skew_edge` | 0.0 | Put skew premium − call skew premium must exceed this, per share |
 | `atm_iv_source` | `auto` | `auto`, `quoted` or `calculated`; see the baseline above |
@@ -75,17 +98,21 @@ How it works, per scan:
 
 **Output columns:** `ticker, expiry, dte, spot, call_strike, put_strike, call_bid, call_ask, put_bid, put_ask, call_mid, put_mid, natural_net_debit, mid_net_debit, call_delta, put_delta, call_iv, put_iv, call_iv_source, put_iv_source, atm_iv, atm_iv_source, call_flat_price, put_flat_price, call_skew_premium, put_skew_premium, net_skew_edge, skew, skew_percentile, call_oi, put_oi, call_volume, put_volume`.
 
-**Highlighting rule (in `monitor_risk_reversals.py`, verified):** each printed result gets a `strike_diff` column, `|call strike − put strike|`. When it is below `--max-strike-diff` (default $50), the row is shown in bold white on green and ends with `<<< NARROW`. It uses the `call_strike` and `put_strike` output columns.
+**Highlighting rule (in `monitor_risk_reversals.py`):** each printed result gets a `strike_diff` column, `|call strike − put strike|`. When it is below `--max-strike-diff` (default $50), the row is shown in bold white on green and ends with `<<< NARROW`. It uses the `call_strike` and `put_strike` output columns.
 
-**Tuning:** if nothing matches, widen `max_natural_net_debit` or `max_mid_abs_diff`.
+**Tuning:** if nothing matches, the usual levers are `max_natural_net_debit` and `max_mid_abs_diff` (looser net-even test), `--max-distance-pct` (wider strikes), the open-interest, volume and spread limits, and the delta range. If too many wide, low-quality pairs match, tighten `--max-distance-pct` or `min_net_skew_edge`.
 
 **Behavior notes:**
 
 - Only opportunities not already shown in the current run are printed. With `--log`, every scan and all of its matches are written to a JSONL file, which `rr_top.py` displays live.
 - The terminal output shows new opportunities only, and the terminal beeps when there are new ones. Restarting resets this memory.
-- `--etf-watchlist` monitors the de-duplicated top 10 holdings of QQQ and SPY (at most 20 symbols), refreshed once a day.
+- `--etf-watchlist` monitors the de-duplicated top 10 companies of QQQ and SPY (at most 20 symbols; GOOGL and GOOG count once), refreshed once a day.
 - Each scan makes one option-chain call per ticker. Keep the interval and ticker list modest to avoid Schwab rate limits; the monitor backs off automatically on errors.
 - Dividend yield is taken from each ticker's option chain on every scan; if it is missing, 0 is used.
+- Scans run only during the regular equity-options session (9:30 to 16:00 ET) unless `--ignore-market-hours` or `--once` is used. While the market is closed the monitor sleeps and writes nothing to the log.
+- On a rate limit or other Schwab error the monitor waits and retries, starting at 30 seconds and doubling up to 10 minutes. A bad symbol is skipped with a warning.
+- The Schwab refresh token lasts 7 days and cannot be renewed automatically. The monitor warns for the last 24 hours and exits with code 3 once it expires; run `schwab auth login` again.
+- Share-class tickers such as `BRK.B` are converted to the form Schwab requires (`BRK/B`).
 
 ## Installation and running guide
 
@@ -137,7 +164,7 @@ schwab auth status      # authenticated should be true
 schwab quote list --symbols AAPL
 ```
 
-The access token refreshes automatically. The refresh token expires after about 7 days; when `refresh_token_expires_in_s` hits 0, or the monitor exits with an auth error, log in again.
+The access token (about 30 minutes) refreshes automatically. The refresh token expires after about 7 days and cannot be renewed without logging in again. The monitor prints a warning when less than 24 hours remain (repeated hourly, and shown in `rr_top`), and exits with an auth error once it expires; run `schwab auth login` again.
 
 ### 4. Set up this project
 

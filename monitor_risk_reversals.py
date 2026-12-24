@@ -25,6 +25,7 @@ import argparse
 import json
 import math
 import os
+import re
 import shutil
 import signal
 import subprocess
@@ -101,6 +102,15 @@ def _f(val, default: float = 0.0) -> float:
     return default if math.isnan(x) else x
 
 
+_SHARE_CLASS = re.compile(r"^([A-Z]+)[.\-]([A-Z])$")
+
+
+def schwab_symbol(symbol: str) -> str:
+    """Schwab writes share classes with a slash (BRK/B); watchlists use BRK.B or BRK-B."""
+    m = _SHARE_CLASS.match(symbol.upper())
+    return f"{m.group(1)}/{m.group(2)}" if m else symbol.upper()
+
+
 def fetch_schwab_contracts(
     schwab_bin: str,
     tickers: Iterable[str],
@@ -122,7 +132,7 @@ def fetch_schwab_contracts(
         try:
             chain = run_schwab(
                 schwab_bin, "option-chain", "get",
-                "--symbol", symbol,
+                "--symbol", schwab_symbol(symbol),
                 "--contract-type", "ALL",
                 "--from-date", from_date,
                 "--to-date", to_date,
@@ -189,6 +199,30 @@ def fetch_schwab_contracts(
 # --------------------------------------------------------------------------- #
 # Monitoring loop
 # --------------------------------------------------------------------------- #
+REFRESH_WARN_SECONDS = 24 * 3600  # warn when the Schwab refresh token has less than this left
+REFRESH_WARN_REPEAT = 3600  # ...and repeat the warning at most this often
+
+
+def refresh_token_seconds_left(schwab_bin: str) -> Optional[float]:
+    """Seconds until the Schwab refresh token expires (local check, no network), or None if unknown."""
+    try:
+        left = run_schwab(schwab_bin, "auth", "status").get("refresh_token_expires_in_s")
+        return float(left) if left is not None else None
+    except Exception:  # noqa: BLE001 - purely advisory
+        return None
+
+
+def refresh_token_warning(left: Optional[float]) -> Optional[str]:
+    """Warning text if the refresh token is close to expiring, else None."""
+    if left is None or left >= REFRESH_WARN_SECONDS:
+        return None
+    if left <= 0:
+        return "Schwab refresh token has EXPIRED. Run `schwab auth login`."
+    expires = datetime.fromtimestamp(time.time() + left)
+    return (f"Schwab refresh token expires in {left / 3600:.1f}h (at {expires:%a %Y-%m-%d %H:%M}). "
+            f"The monitor will stop then. Run `schwab auth login` to renew.")
+
+
 def market_is_open(schwab_bin: str) -> bool:
     """True if the equity-options regular session is open right now (fails open on errors)."""
     try:
@@ -277,7 +311,7 @@ def resolve_tickers(args, previous: Optional[list[str]] = None) -> list[str]:
         path = Path(args.etf_watchlist_file)
         try:
             if etf_watchlist.refresh_if_stale(path, etfs, args.etf_top):
-                print(f"[{datetime.now():%H:%M:%S}] ETF watchlist refreshed from Yahoo Finance ({path})")
+                print(f"[{datetime.now():%H:%M:%S}] ETF watchlist refreshed ({path})")
         except Exception as exc:  # noqa: BLE001
             if not path.exists():
                 raise
@@ -289,16 +323,18 @@ def resolve_tickers(args, previous: Optional[list[str]] = None) -> list[str]:
 
 
 def write_scan_log(path: str, now: datetime, interval: int, tickers: list[str], n_contracts: int,
-                   results, is_new: list[bool]) -> None:
+                   results, is_new: list[bool], token_hours_left: Optional[float] = None) -> None:
     """
     Append one scan record and one hit record per current match to a JSONL file.
     Every scan is logged (not only new hits) so a viewer such as rr_top.py can show live data.
-      {"type":"scan","scan_id":...,"ts":...,"interval":...,"tickers":N,"contracts":N,"matches":N}
+      {"type":"scan","scan_id":...,"ts":...,"interval":...,"tickers":N,"contracts":N,"matches":N,
+       "refresh_token_hours_left":float|null}
       {"type":"hit","scan_id":...,"ts":...,"new":bool, ...all output columns...}
     """
     scan_id = now.isoformat()
     lines = [json.dumps({"type": "scan", "scan_id": scan_id, "ts": scan_id, "interval": interval,
-                         "tickers": len(tickers), "contracts": n_contracts, "matches": len(results)})]
+                         "tickers": len(tickers), "contracts": n_contracts, "matches": len(results),
+                         "refresh_token_hours_left": token_hours_left})]
     for rec, new_flag in zip(results.to_dict("records"), is_new):
         lines.append(json.dumps({"type": "hit", "scan_id": scan_id, "ts": scan_id, "new": new_flag, **rec},
                                 default=str))
@@ -342,6 +378,8 @@ def main() -> int:
     ap.add_argument("--log", default=None, help="append every scan (a scan record plus all current matches, flagged new or not) to this JSONL file; view live with rr_top.py")
     args = ap.parse_args()
 
+    sys.stdout.reconfigure(line_buffering=True)  # show progress immediately when redirected (nohup, > file)
+
     schwab_bin = resolve_schwab_bin(args.schwab_bin)
     try:
         tickers = resolve_tickers(args)
@@ -377,6 +415,8 @@ def main() -> int:
     seen: set[tuple] = set()
     div_yields: dict[str, float] = {}  # filled per ticker from each chain's dividendYield
     backoff = 0
+    token_left: Optional[float] = None
+    last_token_warn = 0.0
 
     shown = tickers if len(tickers) <= 12 else tickers[:12] + [f"... (+{len(tickers) - 12} more)"]
     print(f"Monitoring {shown} every {args.interval}s via {schwab_bin}. Ctrl-C to stop.")
@@ -384,6 +424,11 @@ def main() -> int:
         now = datetime.now()
         as_of = date.today()
         wait = args.interval
+        token_left = refresh_token_seconds_left(schwab_bin)
+        warning = refresh_token_warning(token_left)
+        if warning and time.monotonic() - last_token_warn >= REFRESH_WARN_REPEAT:
+            print(f"[{now:%H:%M:%S}] [WARN] {warning}", file=sys.stderr)
+            last_token_warn = time.monotonic()
         try:
             if not args.once and not args.ignore_market_hours and not market_is_open(schwab_bin):
                 print(f"[{now:%H:%M:%S}] market closed; sleeping")
@@ -416,7 +461,8 @@ def main() -> int:
                     if len(new):
                         print("\a" + format_results(new.head(args.top), args.max_strike_diff, not args.no_color))
                 if args.log:
-                    write_scan_log(args.log, now, args.interval, tickers, len(contracts), results, is_new)
+                    write_scan_log(args.log, now, args.interval, tickers, len(contracts), results, is_new,
+                                   None if token_left is None else round(token_left / 3600, 2))
         except SchwabError as exc:
             if exc.exit_code == EXIT_AUTH:
                 print(f"[FATAL] Schwab auth problem ({exc}). Run `schwab auth login` and restart.", file=sys.stderr)

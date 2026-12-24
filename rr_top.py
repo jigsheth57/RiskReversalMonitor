@@ -129,6 +129,7 @@ class Book:
         age = now - last if last else None
         return {"last": last, "age": age, "interval": interval, "contracts": sc.get("contracts"),
                 "tickers": sc.get("tickers"), "matches": sc.get("matches"),
+                "token_hours": sc.get("refresh_token_hours_left"),
                 "stale": age is not None and age > 2 * interval + 30}
 
 
@@ -161,6 +162,9 @@ def summary_line(book: Book, st: dict, sort_label: str, desc: bool, rows: list[d
         bits.append(f"{st['tickers']} tickers, {st['contracts']} contracts")
     bits.append(f"{live} live / {len(rows) - live} gone{'' if show_gone else ' (hidden)'}")
     bits.append(f"sort: {sort_label}{'↓' if desc else '↑'}")
+    th = st.get("token_hours")
+    if th is not None and th < 24:
+        bits.append("SCHWAB LOGIN EXPIRES IN %.1fh" % th if th > 0 else "SCHWAB LOGIN EXPIRED")
     if paused:
         bits.append("PAUSED")
     return " | ".join(bits)
@@ -220,7 +224,9 @@ def run_tui(stdscr, book: Book, args) -> None:
 
         put(0, "rr_top - risk reversal monitor", curses.A_BOLD)
         put(1, summary_line(book, st, SORTS[sort_idx][0], desc, rows_all, show_gone, paused, now),
-            curses.color_pair(3) | curses.A_BOLD if st["stale"] else curses.color_pair(4))
+            curses.color_pair(3) | curses.A_BOLD
+            if st["stale"] or (st.get("token_hours") is not None and st["token_hours"] < 24)
+            else curses.color_pair(4))
         put(3, HEADER, curses.A_REVERSE)
         body = h - 5
         for i, r in enumerate(rows[:max(0, body)]):
