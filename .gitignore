@@ -3,3 +3,5 @@ __pycache__/
 *.jsonl
 .DS_Store
 etf_watchlist.txt
+nasdaq_100_and_s_p_500_tickers.txt
+logs/

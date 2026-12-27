@@ -22,6 +22,8 @@ The watchlist can be your own tickers, a file, or the top holdings of ETFs such 
 |---|---|
 | `monitor_risk_reversals.py` | Continuous monitor (Schwab data). Run this. |
 | `etf_watchlist.py` | Builds a daily watchlist from the top holdings of ETFs (QQQ and SPY by default) via Yahoo Finance and State Street, merging share classes of the same company. Used by `--etf-watchlist`. |
+| `run_monitor.sh` | Runs the monitor with daily log rotation (one `hits-DATE.jsonl` and one `monitor-DATE.log` per day, old files deleted). The recommended way to run it. |
+| `run_viewer.sh` | Runs the live alert viewer on the daily logs; follows today's file and switches at midnight. |
 | `rr_top.py` | `top`-style live viewer for the monitor's `--log` file. See the User Guide. |
 | `USER_GUIDE.md` | All command-line options, run recipes, output columns, troubleshooting. |
 | `risk_reversal_screener.py` | Screening logic (`OptionContract`, `ScreenerConfig`, `SkewHistoryRow`, `screen_bullish_risk_reversals`). Included in this repo. |
@@ -104,12 +106,12 @@ The watchlist can be your own tickers, a file, or the top holdings of ETFs such 
 
 **Behavior notes:**
 
-- Only opportunities not already shown in the current run are printed. With `--log`, every scan and all of its matches are written to a JSONL file, which `rr_top.py` displays live.
+- Only opportunities not already shown in the current run are printed. With `--log`, every scan and all of its matches are written to a JSONL file, which `rr_top.py` displays live. With a `{date}` in the log path (as `run_monitor.sh` does) there is one file per day, and each new day starts fresh: opportunities that persist overnight are reported as new again in the new day's file.
 - The terminal output shows new opportunities only, and the terminal beeps when there are new ones. Restarting resets this memory.
 - `--etf-watchlist` monitors the de-duplicated top 10 companies of QQQ and SPY (at most 20 symbols; GOOGL and GOOG count once), refreshed once a day.
 - Each scan makes one option-chain call per ticker. Keep the interval and ticker list modest to avoid Schwab rate limits; the monitor backs off automatically on errors.
 - Dividend yield is taken from each ticker's option chain on every scan; if it is missing, 0 is used.
-- Scans run only during the regular equity-options session (9:30 to 16:00 ET) unless `--ignore-market-hours` or `--once` is used. While the market is closed the monitor sleeps and writes nothing to the log.
+- Scans run only during the regular equity-options session (9:30 to 16:00 ET) unless `--ignore-market-hours` or `--once` is used. While the market is closed the monitor sleeps and logs no scans (it still prints a `market closed; sleeping` line each check).
 - On a rate limit or other Schwab error the monitor waits and retries, starting at 30 seconds and doubling up to 10 minutes. A bad symbol is skipped with a warning.
 - The Schwab refresh token lasts 7 days and cannot be renewed automatically. The monitor warns for the last 24 hours and exits with code 3 once it expires; run `schwab auth login` again.
 - Share-class tickers such as `BRK.B` are converted to the form Schwab requires (`BRK/B`).
@@ -182,13 +184,23 @@ python monitor_risk_reversals.py --once --ignore-market-hours
 
 You should see a line like `[12:34:56] 1840 contracts scanned; 3 matches, 3 new`, followed by a results table if there are matches.
 
-### 6. Run continuously
+### 6. Run continuously, with daily log rotation
+
+In one terminal, the monitor (defaults to the top companies of QQQ and SPY; any monitor options can be added):
 
 ```bash
-python monitor_risk_reversals.py
+./run_monitor.sh
 ```
 
-Stop with Ctrl-C. See the [User Guide](USER_GUIDE.md) for options.
+In a second terminal, the live alert viewer:
+
+```bash
+./run_viewer.sh
+```
+
+`run_monitor.sh` writes `logs/hits-YYYY-MM-DD.jsonl` (scan and match records) and `logs/monitor-YYYY-MM-DD.log` (console output), starts a fresh pair of files at local midnight without restarting (no `hits` file is created on days with no scans), and deletes files older than 14 days. `run_viewer.sh` reads today's `hits` file, switches to the new day's file by itself at midnight, and shows the newest earlier day while today's file doesn't exist yet (overnight, weekends). Stop either with Ctrl-C. Details, settings (`LOG_DIR`, `RETAIN_DAYS`) and options are in the [User Guide](USER_GUIDE.md#daily-log-rotation-run_monitorsh-and-run_viewersh).
+
+To run the Python programs directly instead, without rotation: `python monitor_risk_reversals.py` (Ctrl-C to stop).
 
 ### More options
 

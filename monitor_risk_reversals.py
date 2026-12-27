@@ -322,6 +322,11 @@ def resolve_tickers(args, previous: Optional[list[str]] = None) -> list[str]:
     return list(dict.fromkeys(out))
 
 
+def log_path_for(template: str, now: datetime) -> str:
+    """Expand {date} in a --log path to today's date (YYYY-MM-DD), giving one file per day."""
+    return template.replace("{date}", now.strftime("%Y-%m-%d"))
+
+
 def write_scan_log(path: str, now: datetime, interval: int, tickers: list[str], n_contracts: int,
                    results, is_new: list[bool], token_hours_left: Optional[float] = None) -> None:
     """
@@ -338,6 +343,7 @@ def write_scan_log(path: str, now: datetime, interval: int, tickers: list[str], 
     for rec, new_flag in zip(results.to_dict("records"), is_new):
         lines.append(json.dumps({"type": "hit", "scan_id": scan_id, "ts": scan_id, "new": new_flag, **rec},
                                 default=str))
+    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
     with open(path, "a") as fh:
         fh.write("\n".join(lines) + "\n")
 
@@ -375,7 +381,7 @@ def main() -> int:
     ap.add_argument("--solve-iv", action="store_true",
                     help="solve each leg's IV from its mid price instead of using Schwab's quoted IV "
                          "(Schwab's IV is the default; mid-price solving is the fallback when it is missing)")
-    ap.add_argument("--log", default=None, help="append every scan (a scan record plus all current matches, flagged new or not) to this JSONL file; view live with rr_top.py")
+    ap.add_argument("--log", default=None, help="append every scan (a scan record plus all current matches, flagged new or not) to this JSONL file; a {date} in the path becomes YYYY-MM-DD, giving one file per day (e.g. logs/hits-{date}.jsonl); view live with rr_top.py")
     args = ap.parse_args()
 
     sys.stdout.reconfigure(line_buffering=True)  # show progress immediately when redirected (nohup, > file)
@@ -406,13 +412,15 @@ def main() -> int:
 
     def _stop(*_):
         nonlocal stop
+        if not stop:
+            print("\nStopping after current step...")
         stop = True
-        print("\nStopping after current step...")
 
     signal.signal(signal.SIGINT, _stop)
     signal.signal(signal.SIGTERM, _stop)
 
     seen: set[tuple] = set()
+    log_path: Optional[str] = None  # today's log file when --log contains {date}
     div_yields: dict[str, float] = {}  # filled per ticker from each chain's dividendYield
     backoff = 0
     token_left: Optional[float] = None
@@ -449,6 +457,12 @@ def main() -> int:
                     break
                 results = screen_bullish_risk_reversals(contracts, skew_history, as_of=as_of, cfg=cfg)
                 backoff = 0
+                if args.log:
+                    new_path = log_path_for(args.log, now)
+                    if log_path is not None and new_path != log_path:
+                        seen.clear()  # a new day's log starts fresh: opportunities are "new" again in it
+                        print(f"[{now:%H:%M:%S}] new day: logging to {new_path}")
+                    log_path = new_path
                 keys = [row_key(r) for r in results.itertuples(index=False)]
                 is_new = [k not in seen for k in keys]
                 seen.update(keys)
@@ -461,7 +475,7 @@ def main() -> int:
                     if len(new):
                         print("\a" + format_results(new.head(args.top), args.max_strike_diff, not args.no_color))
                 if args.log:
-                    write_scan_log(args.log, now, args.interval, tickers, len(contracts), results, is_new,
+                    write_scan_log(log_path, now, args.interval, tickers, len(contracts), results, is_new,
                                    None if token_left is None else round(token_left / 3600, 2))
         except SchwabError as exc:
             if exc.exit_code == EXIT_AUTH:

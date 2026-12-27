@@ -5,6 +5,10 @@ rr_top: a `top`-style live view of the risk-reversal opportunities in the monito
     python monitor_risk_reversals.py --log hits.jsonl        # terminal 1
     python rr_top.py hits.jsonl                              # terminal 2
 
+Daily log files: use {date} in the path (see run_monitor.sh and run_viewer.sh):
+    python monitor_risk_reversals.py --log "logs/hits-{date}.jsonl"
+    python rr_top.py "logs/hits-{date}.jsonl"                # follows today's file, switches at midnight
+
 Each monitor scan appends a scan record plus every current match. rr_top tails the file and shows,
 for each opportunity (ticker, expiry, call strike, put strike), its latest numbers, how they have
 moved since it was first seen, and whether it is still matching in the most recent scan.
@@ -17,6 +21,7 @@ from __future__ import annotations
 
 import argparse
 import curses
+import glob
 import json
 import os
 import sys
@@ -53,6 +58,21 @@ def fmt_age(seconds: float) -> str:
     return f"{seconds // 86400}d"
 
 
+def resolve_path(template: str, today: Optional[datetime] = None) -> str:
+    """
+    Turn a path with {date} into the file to read now. Today's file if it exists; otherwise the
+    newest earlier file matching the pattern (so the view isn't blank overnight or on weekends);
+    otherwise today's name (to wait for it). A path without {date} is returned unchanged.
+    """
+    if "{date}" not in template:
+        return template
+    today_path = template.replace("{date}", (today or datetime.now()).strftime("%Y-%m-%d"))
+    if os.path.exists(today_path):
+        return today_path
+    found = sorted(glob.glob(template.replace("{date}", "[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]")))
+    return found[-1] if found else today_path
+
+
 class Book:
     """Incrementally parses the JSONL log into the latest state of every opportunity."""
 
@@ -63,6 +83,11 @@ class Book:
         self.latest_scan: Optional[dict] = None
         self.latest_scan_id: Optional[str] = None
         self.bad_lines = 0
+
+    def switch(self, path: str) -> None:
+        """Start reading a different file (for example after the daily log rolls over)."""
+        if path != self.path:
+            self.__init__(path)
 
     def feed(self) -> bool:
         """Read any newly appended complete lines. Returns True if anything changed."""
@@ -179,6 +204,7 @@ def ordered(rows: list[dict], sort_idx: int, desc: bool, show_gone: bool) -> lis
 
 
 def plain(book: Book, args) -> None:
+    book.switch(resolve_path(args.file))
     book.feed()
     now = time.time()
     rows = ordered(book.rows(), 0, True, args.show_gone)
@@ -206,6 +232,7 @@ def run_tui(stdscr, book: Book, args) -> None:
     while True:
         now = time.time()
         if not paused and now - last_read >= args.refresh:
+            book.switch(resolve_path(args.file))  # follows the daily log across midnight
             book.feed()
             last_read = now
         rows_all = book.rows()
@@ -265,7 +292,10 @@ def run_tui(stdscr, book: Book, args) -> None:
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("file", nargs="?", default="hits.jsonl", help="JSONL log written by the monitor's --log")
+    ap.add_argument("file", nargs="?", default="hits.jsonl",
+                    help="JSONL log written by the monitor's --log. A {date} in the path (e.g. "
+                         "logs/hits-{date}.jsonl) follows today's file, switches at midnight, and falls back to "
+                         "the newest earlier file while today's does not exist yet")
     ap.add_argument("--refresh", type=float, default=1.0, help="seconds between file checks (default 1)")
     ap.add_argument("--max-strike-diff", type=float, default=50.0,
                     help="highlight rows with |call strike - put strike| below this (default 50)")
@@ -273,7 +303,7 @@ def main() -> int:
     ap.add_argument("--plain", action="store_true", help="print the table once and exit (also used when not a terminal)")
     args = ap.parse_args()
 
-    book = Book(args.file)
+    book = Book(resolve_path(args.file))
     if args.plain or not sys.stdout.isatty():
         plain(book, args)
         return 0

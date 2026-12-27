@@ -6,19 +6,19 @@ Run commands from the project folder with the project venv active and Schwab log
 
 ## Typical setup
 
-Most people run two terminals. In the first, the monitor, watching the top holdings of QQQ and SPY and recording every scan:
+Most people run two terminals with the two scripts. In the first, the monitor, watching the top companies of QQQ and SPY and writing daily-rotated logs:
 
 ```bash
-python monitor_risk_reversals.py --etf-watchlist --log hits.jsonl
+./run_monitor.sh
 ```
 
-In the second, the live view of that file:
+In the second, the live alert viewer on those logs:
 
 ```bash
-python rr_top.py hits.jsonl
+./run_viewer.sh
 ```
 
-Add `--ignore-market-hours` to the first command to try it after the close (the quotes are then the last ones of the day). Log in to Schwab first (`schwab auth login`); the login lasts 7 days, and both the monitor and `rr_top` warn when under 24 hours remain.
+Log in to Schwab first (`schwab auth login`); the login lasts 7 days, and both the monitor and the viewer warn when under 24 hours remain. To try it after the close, run `./run_monitor.sh --etf-watchlist --ignore-market-hours` (the quotes are then the last ones of the day). Both scripts are explained under [Daily log rotation](#daily-log-rotation-run_monitorsh-and-run_viewersh); the plain Python commands (`python monitor_risk_reversals.py --log hits.jsonl` and `python rr_top.py hits.jsonl`) still work and write a single file with no rotation.
 
 ## Quick reference
 
@@ -104,19 +104,79 @@ The `atm_iv_source` column in the output shows which was used. If Schwab's quote
 
 ### Output and logging
 
-**`--log FILE`**: appends to a JSONL file after every scan: one `scan` record (`scan_id`, `ts`, `interval`, `tickers`, `contracts`, `matches`, `refresh_token_hours_left`), then one `hit` record for **every current match** with the same `scan_id`, a `new` true/false flag, and every output column. Dates are written as text. Scans with no matches still write the scan record, which is how a viewer knows the monitor is alive. The file grows with every scan (about 20 lines per scan for a 20-symbol list), so rotate or delete it now and then. Reading it back:
+**`--log FILE`**: appends to a JSONL file after every scan: one `scan` record (`scan_id`, `ts`, `interval`, `tickers`, `contracts`, `matches`, `refresh_token_hours_left`), then one `hit` record for **every current match** with the same `scan_id`, a `new` true/false flag, and every output column. Dates are written as text. Scans with no matches still write the scan record, which is how a viewer knows the monitor is alive. The file grows with every scan (about 20 lines per scan for a 20-symbol list). A `{date}` in the path becomes today's date (`--log "logs/hits-{date}.jsonl"`), giving one file per day, created as needed; `run_monitor.sh` does this for you. Without `{date}`, one file grows without limit. Reading it back:
 
 ```bash
 python -c "import json; [print(r['ticker'], r['call_strike'], r['put_strike'], r['net_skew_edge']) for r in map(json.loads, open('hits.jsonl')) if r['type']=='hit' and r['new']]"
 ```
 
-An opportunity counts as new the first time its ticker, expiry and strikes appear in the current run. Restarting the monitor starts the memory over, so earlier hits can be flagged new again. While the market is closed and the monitor is sleeping, nothing is written (unless `--ignore-market-hours` is set). To watch the log live, use `rr_top.py` (below).
+An opportunity counts as new the first time its ticker, expiry and strikes appear in the current run (and, with `{date}`, in the current day's file: the memory is cleared when the date changes). Restarting the monitor also starts the memory over, so earlier hits can be flagged new again. While the market is closed and the monitor is sleeping, no scans run and nothing is written to this file (unless `--ignore-market-hours` is set). To watch the log live, use `rr_top.py` (below).
 
 **Console output**: each scan prints one status line, for example `[17:10:16] 730 contracts scanned; 1 matches, 1 new`, then a table of the new rows only. The terminal bell sounds when there are new rows.
 
 ### Schwab CLI location
 
 **`--schwab-bin`**: path to the `schwab` executable. If omitted, the monitor tries the `SCHWAB_BIN` environment variable, then `../SchwabMCP/schwab-cli/.venv/bin/schwab`, then `schwab` on your PATH. A path you pass explicitly that does not exist is an error.
+
+## Daily log rotation: run_monitor.sh and run_viewer.sh
+
+Two bash scripts in the project folder run the monitor and the viewer with one log file per day. They work with the macOS system bash and newer versions, and they `cd` to the project folder themselves, so you can start them from anywhere.
+
+### run_monitor.sh
+
+```bash
+./run_monitor.sh                       # default: --etf-watchlist
+./run_monitor.sh -t AAPL,NVDA -i 120   # any monitor options; replaces the default
+./run_monitor.sh --etf-watchlist --ignore-market-hours
+```
+
+Every argument is passed straight to `monitor_risk_reversals.py`. With no arguments it uses `--etf-watchlist`. The script supplies `--log logs/hits-{date}.jsonl` and `--no-color` itself, so don't pass those. It writes two files per day into `logs/`:
+
+| File | Contents |
+|---|---|
+| `hits-YYYY-MM-DD.jsonl` | The scan and match records (see `--log` above). This is what the viewer reads |
+| `monitor-YYYY-MM-DD.log` | The monitor's console output, stdout and stderr together: scan lines, new-opportunity tables, warnings (including the refresh-token warning) |
+
+How rotation works:
+
+- **At local midnight, with no restart.** The date is taken from the system clock each time a line is written, so lines go to the file for the day they were produced. A scan that straddles midnight may put its last console lines in the new day's file.
+- **A new day starts clean.** The monitor clears its "already shown" memory when the log date changes, so an opportunity that persisted overnight is flagged new again in the new day's file and the viewer's `SEEN` time restarts. (The hits file is only written by scans, so in practice the first scan of the next session starts it.)
+- **Old logs are deleted.** At startup and whenever the date changes, files named `hits-*.jsonl` and `monitor-*.log` in the log folder older than `RETAIN_DAYS` days are removed. Nothing else is touched.
+- **Weekends, holidays and overnight.** While the market is closed the monitor sleeps and runs no scans, so no `hits` file is created, but it still prints a `market closed; sleeping` line every 5 minutes, so a (small) `monitor-DATE.log` is written for every calendar day. The viewer keeps showing the last trading day in the meantime.
+
+Settings are environment variables:
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `LOG_DIR` | `logs` | Where the log files go (relative to the project folder, or an absolute path) |
+| `RETAIN_DAYS` | `14` | Days of logs to keep |
+| `PYTHON` | `.venv/bin/python`, else `python3` | Python interpreter to use |
+| `ECHO` | `0` | Set to `1` to also show the monitor's output on the terminal while logging it |
+
+Example: `LOG_DIR=/var/log/rr RETAIN_DAYS=30 ECHO=1 ./run_monitor.sh -t SPY,QQQ`.
+
+Stopping: Ctrl-C in the terminal, or `kill <pid>` / `kill -INT <pid>` on the script. The signal is passed to the monitor, which finishes its current request, and the script waits for the last output to be written and exits with the monitor's exit code (3 for a Schwab login problem; see the exit-code table below). To run it in the background: `nohup ./run_monitor.sh > /dev/null 2>&1 &` (everything is in `logs/` anyway); stop it with `pkill -INT -f monitor_risk_reversals.py`.
+
+### run_viewer.sh
+
+```bash
+./run_viewer.sh                       # follow today's log
+./run_viewer.sh 2026-12-23            # look at one past day
+./run_viewer.sh --plain               # print today's table once and exit
+./run_viewer.sh 2026-12-23 --plain    # a past day, printed once
+./run_viewer.sh --max-strike-diff 30  # any rr_top.py options
+```
+
+It starts `rr_top.py` on `logs/hits-{date}.jsonl`, so everything in [Live view](#live-view-rr_top) applies (columns, colors, keys). An optional first argument of the form `YYYY-MM-DD` shows that day's file instead; all other arguments go to `rr_top.py`. It uses the same `LOG_DIR` and `PYTHON` variables as the monitor script, so set them the same way for both.
+
+What the viewer does about the daily files:
+
+- **Follows today's file.** It re-checks the date about once a second and switches to the new day's file as soon as it exists, with no restart.
+- **Never goes blank.** If today's file doesn't exist yet (overnight, weekends, before the first scan of the day), it shows the newest earlier day. The header names the file and the age of the last scan, and shows `STALE` in red once that scan is older than twice the scan interval plus 30 seconds. When the new file appears it switches over.
+- **Past days are fixed.** With a date argument it reads only that file and does not move to other days. If there is no log for that day, it lists the days that exist and exits with an error.
+- **Waiting state.** With no log files at all, the header shows the name of today's file and `waiting for first scan`.
+
+The same `{date}` support is in the Python programs, if you want your own layout: `python monitor_risk_reversals.py --log "mylogs/scan-{date}.jsonl"` and `python rr_top.py "mylogs/scan-{date}.jsonl"`.
 
 ## Live view: rr_top
 
@@ -126,7 +186,7 @@ An opportunity counts as new the first time its ticker, expiry and strikes appea
 python rr_top.py hits.jsonl
 ```
 
-It reads only new lines appended to the file (about once a second), so it stays light, and it needs no dependencies beyond the Python standard library. It shows one row per opportunity (ticker, expiry, call strike, put strike) with the latest numbers from the most recent scan in which it matched.
+It reads only new lines appended to the file (about once a second; for daily logs use `./run_viewer.sh`, which also switches files at midnight), so it stays light, and it needs no dependencies beyond the Python standard library. It shows one row per opportunity (ticker, expiry, call strike, put strike) with the latest numbers from the most recent scan in which it matched.
 
 | Column | Meaning |
 |---|---|
@@ -167,12 +227,16 @@ Options: `--refresh SECONDS` (file check interval, default 1), `--max-strike-dif
 | Index ETFs, scan every 2 minutes | `python monitor_risk_reversals.py -t SPY,QQQ,IWM -i 120` |
 | Only near-the-money structures | `python monitor_risk_reversals.py --max-distance-pct 8` |
 | Allow wide structures, highlight tight ones | `python monitor_risk_reversals.py --max-distance-pct 25 --max-strike-diff 30` |
-| Record every scan to a file, then watch it in a second terminal | `python monitor_risk_reversals.py --log hits.jsonl` and `python rr_top.py hits.jsonl` |
-| Same, ignoring market hours (after the close) | `python monitor_risk_reversals.py --etf-watchlist --log hits.jsonl --ignore-market-hours` |
+| Run with daily rotating logs, then watch them in a second terminal | `./run_monitor.sh` and `./run_viewer.sh` |
+| Daily logs with your own options | `./run_monitor.sh -t SPY,QQQ -i 120` |
+| Keep 30 days of logs in another folder | `LOG_DIR=/var/log/rr RETAIN_DAYS=30 ./run_monitor.sh` (and `LOG_DIR=/var/log/rr ./run_viewer.sh`) |
+| Look at a past day's alerts | `./run_viewer.sh 2026-12-23` |
+| Single log file, no rotation | `python monitor_risk_reversals.py --log hits.jsonl` and `python rr_top.py hits.jsonl` |
+| Same, ignoring market hours (after the close) | `./run_monitor.sh --etf-watchlist --ignore-market-hours` |
 | Use calculated ATM IV only | `python monitor_risk_reversals.py --atm-iv-source calculated` |
 | Show only the top 5 rows | `python monitor_risk_reversals.py --top 5` |
-| Run in the background, keep a log | `nohup python monitor_risk_reversals.py --no-color --log hits.jsonl > monitor.out 2>&1 &` |
-| Stop a background run | `pkill -INT -f monitor_risk_reversals.py`, or `kill -INT <pid>` (finishes the current request, then exits) |
+| Run in the background | `nohup ./run_monitor.sh > /dev/null 2>&1 &` (output is in `logs/monitor-DATE.log`) |
+| Stop a background run | `pkill -INT -f monitor_risk_reversals.py`, or `kill <pid>` on the script (finishes the current request, then exits) |
 
 ## Settings that need a code edit
 
@@ -243,6 +307,10 @@ Prices are per share; one contract is 100 shares.
 | Contracts scanned but no matches | Loosen the thresholds above, raise `--max-distance-pct`, and try `--atm-iv-source calculated` |
 | Repeated `RATE_LIMITED` warnings | Raise `--interval` or scan fewer tickers |
 | Garbled characters in a saved log | Use `--no-color` |
+| `run_monitor.sh` or `run_viewer.sh`: `Permission denied` | `chmod +x run_monitor.sh run_viewer.sh`, or start them with `bash run_monitor.sh` |
+| `run_viewer.sh` shows an older day's file | Today's log doesn't exist yet: the monitor hasn't completed a scan today (market closed, still starting, or not running). It switches by itself when the file appears |
+| No `hits-*.jsonl` files appear | Look at today's `monitor-DATE.log`. `market closed; sleeping` means no scan has run (the market must be open, or add `--ignore-market-hours`); otherwise check the monitor is running and that `LOG_DIR` is the same for both scripts |
+| Disk filling up with logs | Lower `RETAIN_DAYS`; each day is a few MB at most for a 20-symbol list at the default interval |
 | `rr_top` says "waiting for first scan" | The monitor has not logged a scan yet: it may still be on its first scan, sleeping with the market closed (add `--ignore-market-hours`), or writing to a different file |
 | `rr_top` shows `STALE` | The last scan is older than twice the interval plus 30 s: the monitor stopped, is sleeping with the market closed, or is failing. Check its console output |
 | `rr_top` shows `SCHWAB LOGIN EXPIRES IN X.Xh` | Under 24 hours of Schwab login left; run `schwab auth login` before it expires |
